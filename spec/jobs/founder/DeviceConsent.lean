@@ -119,6 +119,144 @@ def keepOneHostKeyAcrossPairings : IO Unit := withRelay fun relay admin =>
       let restarted ← IO.ofExcept <| stringField (← invitationFor host relay admin) "desktop"
       IO.ofExcept <| requireThat "restart made a new host key" (restarted == original)
 
+private def awaitReplica (device : Host) (identity : String) : IO Json :=
+  untilSome "replica pull through the relay" do
+    let status ← device.api "GET" "/api/host/yoke"
+    let some entry := (status.getObjVal? identity).toOption | return none
+    let some applied := (entry.getObjValAs? Nat "applied").toOption | return none
+    return if applied > 0 then some entry else none
+
+def keepReplicaThroughRelay : IO Unit := withRelay fun relay admin =>
+  IO.FS.withTempDir fun authorityDir => IO.FS.withTempDir fun deviceDir => do
+    let (owner, identity) ← withCryptoHost authorityDir fun authority => do
+      let owner ← authority.agent "Replicated"
+      let identity ← IO.ofExcept <| stringField (← authority.api "GET" "/api/corpora") "id"
+      let qr ← invitationFor authority relay admin
+      withCryptoHost deviceDir fun device => do
+        let (pairing, pending) ← requestPairing authority device qr
+        approvePairing authority device pairing (← IO.ofExcept <| pending.getObjVal? "peer")
+        let enabled ← device.api "POST" ("/api/host/yoke/" ++ identity) (Json.mkObj [])
+        IO.ofExcept <| fieldsMatch enabled (json% {corpora: $(identity), yoke: true})
+        IO.ofExcept <| fieldsMatch (← awaitReplica device identity) (json% {skipped: 0})
+      return (owner, identity)
+    withHost (deviceDir / "yoke" / identity) fun replica => do
+      let agents ← IO.ofExcept <| (← replica.state).getObjVal? "agents"
+      IO.ofExcept <| fieldsMatch (← IO.ofExcept <| uniqueRecord agents "id" (toJson owner)) (json% {name: "Replicated"})
+
+def takeOverWhenTheWriterGoesAway : IO Unit := withRelay fun relay admin =>
+  IO.FS.withTempDir fun authorityDir => IO.FS.withTempDir fun deviceDir => do
+    let (owner, identity) ← withCryptoHost authorityDir fun authority => do
+      let owner ← authority.agent "Replicated"
+      let identity ← IO.ofExcept <| stringField (← authority.api "GET" "/api/corpora") "id"
+      let qr ← invitationFor authority relay admin
+      withCryptoHost deviceDir fun device => do
+        let (pairing, pending) ← requestPairing authority device qr
+        approvePairing authority device pairing (← IO.ofExcept <| pending.getObjVal? "peer")
+        let enabled ← device.api "POST" ("/api/host/yoke/" ++ identity) (Json.mkObj [])
+        IO.ofExcept <| fieldsMatch enabled (json% {corpora: $(identity), yoke: true})
+        IO.ofExcept <| fieldsMatch (← awaitReplica device identity) (json% {skipped: 0})
+      return (owner, identity)
+    withCryptoHost deviceDir fun device => do
+      let requested ← device.api "POST" ("/api/host/yoke/" ++ identity ++ "/takeover") (Json.mkObj []) 202
+      IO.ofExcept <| fieldsMatch requested (json% {corpora: $(identity), takeover: "requested"})
+      let route := "/api/host/corpora/" ++ identity
+      let writer ← untilSome "local writer after takeover" (timeoutMs := 90000) do
+        let records ← IO.ofExcept <| (← device.api "GET" "/api/host").getObjValAs? (Array Json) "corpora"
+        let some record := records.find? (fun item => (item.getObjVal? "id").toOption == some (toJson identity)) | return none
+        if (stringField record "location").toOption != some "Local" then return none
+        let page ← device.api "GET" (route ++ "/api/yoke/history?after=0")
+        let some claim := (page.getObjVal? "writer").toOption | return none
+        return if claim == Json.null then none else some claim
+      let place ← IO.ofExcept <| (← device.api "GET" (route ++ "/api/corpora")).getObjVal? "environment"
+      let added ← device.api "POST" (route ++ "/api/agents") (json% {name: "Planner", role: "Research"}) 201
+      let planner ← IO.ofExcept <| stringField added "id"
+      let agents ← IO.ofExcept <| (← device.api "GET" (route ++ "/api/state")).getObjVal? "agents"
+      IO.ofExcept do
+        fieldsMatch writer (json% {environment: $(← place.getObjVal? "id"), term: 1})
+        fieldsMatch (← uniqueRecord agents "id" (toJson owner)) (json% {name: "Replicated"})
+        fieldsMatch (← uniqueRecord agents "id" (toJson planner)) (json% {name: "Planner"})
+
+private def writerOf (host : Host) (route : String) : IO (Option Json) := do
+  let attempt ← (request host.url "GET" (route ++ "/api/yoke/history?after=0")).toBaseIO
+  let .ok reply := attempt | return none
+  if reply.status != 200 then return none
+  let some page := (Json.parse reply.body).toOption | return none
+  let some claim := (page.getObjVal? "writer").toOption | return none
+  return if claim == Json.null then none else some claim
+
+private def placeOf (host : Host) (route : String) : IO Json := do
+  let corpora ← host.api "GET" (route ++ "/api/corpora")
+  IO.ofExcept do (← corpora.getObjVal? "environment").getObjVal? "id"
+
+private def hasSapi (host : Host) (route : String) (sapi : String) : IO Bool := do
+  let agents ← IO.ofExcept <| (← host.api "GET" (route ++ "/api/state")).getObjVal? "agents"
+  return (uniqueRecord agents "id" (toJson sapi)).toOption.isSome
+
+private def hasNamedSapi (host : Host) (route : String) (name : String) : IO Bool := do
+  let agents ← IO.ofExcept <| (← host.api "GET" (route ++ "/api/state")).getObjVal? "agents"
+  return (uniqueRecord agents "name" (toJson name)).toOption.isSome
+
+private def locationOf (host : Host) (identity : String) : IO (Option String) := do
+  let records ← IO.ofExcept <| (← host.api "GET" "/api/host").getObjValAs? (Array Json) "corpora"
+  let some record := records.find? (fun item => (item.getObjVal? "id").toOption == some (toJson identity)) | return none
+  return (stringField record "location").toOption
+
+def handACorporaBackAndForth : IO Unit := withRelay fun relay admin =>
+  IO.FS.withTempDir fun authorityDir => IO.FS.withTempDir fun deviceDir => do
+    let (owner, identity) ← withCryptoHost authorityDir fun authority => do
+      let owner ← authority.agent "Replicated"
+      let identity ← IO.ofExcept <| stringField (← authority.api "GET" "/api/corpora") "id"
+      let qr ← invitationFor authority relay admin
+      withCryptoHost deviceDir fun device => do
+        let (pairing, pending) ← requestPairing authority device qr
+        approvePairing authority device pairing (← IO.ofExcept <| pending.getObjVal? "peer")
+        let enabled ← device.api "POST" ("/api/host/yoke/" ++ identity) (Json.mkObj [])
+        IO.ofExcept <| fieldsMatch enabled (json% {corpora: $(identity), yoke: true})
+        IO.ofExcept <| fieldsMatch (← awaitReplica device identity) (json% {skipped: 0})
+      return (owner, identity)
+    let route := "/api/host/corpora/" ++ identity
+    let (devicePlace, planner) ← withCryptoHost deviceDir fun device => do
+      let requested ← device.api "POST" ("/api/host/yoke/" ++ identity ++ "/takeover") (Json.mkObj []) 202
+      IO.ofExcept <| fieldsMatch requested (json% {takeover: "requested"})
+      let claim ← untilSome "the takeover claim" (writerOf device route) (timeoutMs := 90000)
+      let place ← placeOf device route
+      IO.ofExcept <| fieldsMatch claim (json% {environment: $(place), term: 1})
+      let added ← device.api "POST" (route ++ "/api/agents") (json% {name: "Planner", role: "Research"}) 201
+      return (place, ← IO.ofExcept <| stringField added "id")
+    let closer ← withCryptoHost authorityDir fun authority => do
+      let authorityPlace ← placeOf authority ""
+      withCryptoHost deviceDir fun device => do
+        let followed ← untilSome "the old writer to follow the new one" (timeoutMs := 90000) do
+          let some claim ← writerOf authority "" | return none
+          if (claim.getObjVal? "environment").toOption != some devicePlace then return none
+          return if (← hasSapi authority "" planner) then some claim else none
+        let forwarded ← authority.api "POST" "/api/agents" (json% {name: "Forwarded", role: "Research"}) 202
+        IO.ofExcept do
+          fieldsMatch followed (json% {term: 1})
+          fieldsMatch forwarded (json% {forwarded: true})
+        let mirrored ← untilSome "the follower's edit back on the follower" (timeoutMs := 90000) do
+          return if (← hasNamedSapi authority "" "Forwarded") && (← hasNamedSapi device route "Forwarded") then some true else none
+        IO.ofExcept <| requireThat "the forwarded edit is missing on one machine" mirrored
+        IO.ofExcept <| requireThat "the new writer lost its link" ((← locationOf device identity) == some "Local")
+      let reclaimed ← untilSome "the old writer to take back over" (timeoutMs := 120000) do
+        let some claim ← writerOf authority "" | return none
+        return if (claim.getObjVal? "environment").toOption == some authorityPlace then some claim else none
+      IO.ofExcept <| fieldsMatch reclaimed (json% {term: 2})
+      let closer ← authority.agent "Closer"
+      withCryptoHost deviceDir fun device => do
+        let stepped ← untilSome "the new writer to step down" (timeoutMs := 90000) do
+          let place ← locationOf device identity
+          return if place == some "Remote" then place else none
+        let pulled ← awaitReplica device identity
+        IO.ofExcept do
+          requireThat "the new writer did not step down" (stepped == "Remote")
+          fieldsMatch pulled (json% {source: $(authorityPlace)})
+      return closer
+    withHost (deviceDir / "yoke" / identity) fun replica => do
+      for sapi in [owner, planner, closer] do
+        IO.ofExcept <| requireThat s!"the replica missed {sapi}" (← hasSapi replica "" sapi)
+      IO.ofExcept <| requireThat "the replica missed the forwarded edit" (← hasNamedSapi replica "" "Forwarded")
+
 private structure Mailbox where
   relay : String
   path : String
