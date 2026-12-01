@@ -119,6 +119,49 @@ def keepOneHostKeyAcrossPairings : IO Unit := withRelay fun relay admin =>
       let restarted ← IO.ofExcept <| stringField (← invitationFor host relay admin) "desktop"
       IO.ofExcept <| requireThat "restart made a new host key" (restarted == original)
 
+private def contactInState (host : Host) (state : String) : IO (Option Json) := do
+  let contacts ← IO.ofExcept <| (← host.api "GET" "/api/host/contacts").getObjValAs? (Array Json) "contacts"
+  return contacts.find? (fun item => (stringField item "state").toOption == some state)
+
+private def messagesWith (host : Host) (contact text : String) : IO (Option (Array Json)) := do
+  let thread ← host.api "GET" ("/api/host/contacts/" ++ contact ++ "/messages")
+  let messages ← IO.ofExcept <| thread.getObjValAs? (Array Json) "messages"
+  return if messages.any (fun item => (stringField item "text").toOption == some text) then some messages else none
+
+def inviteAContactAndExchangeMessages : IO Unit := withRelay fun relay admin =>
+  IO.FS.withTempDir fun inviterDir => IO.FS.withTempDir fun guestDir =>
+    withCryptoHost inviterDir fun inviter => withCryptoHost guestDir fun guest => do
+      let invited ← inviter.api "POST" "/api/host/contacts/invite" (json% {relay: $(relay), token: $(admin), name: "Fem"}) 201
+      let invitation ← IO.ofExcept <| invited.getObjVal? "invitation"
+      let welcome := "hi Fem, it's Sam"
+      let joined ← guest.api "POST" "/api/host/contacts/join" (json% {invitation: $(invitation), name: "Sam", welcome: $(welcome)}) 202
+      let pending ← untilSome "the contact request on the inviter" (contactInState inviter "pending")
+      IO.ofExcept do
+        fieldsMatch pending (json% {name: "Sam", welcome: $(welcome), side: "inviter"})
+        fieldsMatch joined (json% {state: "waiting", side: "guest", code: $(← pending.getObjVal? "code")})
+        requireThat "the invitation exposed relay administration" (!invitation.compress.contains admin)
+      let contact ← IO.ofExcept <| stringField pending "id"
+      let accepted ← inviter.api "POST" ("/api/host/contacts/" ++ contact ++ "/accept") (json% {})
+      IO.ofExcept <| fieldsMatch accepted (json% {state: "accepted", name: "Sam"})
+      let confirmed ← untilSome "the acceptance on the guest" (contactInState guest "accepted")
+      IO.ofExcept <| fieldsMatch confirmed (json% {name: "Fem", id: $(contact)})
+      let route := "/api/host/contacts/" ++ contact ++ "/messages"
+      let hello := "hello Sam"
+      let sent ← inviter.api "POST" route (json% {text: $(hello)}) 201
+      IO.ofExcept <| fieldsMatch sent (json% {author: "me", text: $(hello)})
+      let arrived ← untilSome "the message on the guest" (messagesWith guest contact hello)
+      let #[first] := arrived | throw <| IO.userError "The guest received more than one message"
+      IO.ofExcept do fieldsMatch first (json% {author: "them", text: $(hello), id: $(← sent.getObjVal? "id")})
+      let reply := "hi Fem, got it"
+      let replied ← guest.api "POST" route (json% {text: $(reply)}) 201
+      IO.ofExcept <| fieldsMatch replied (json% {author: "me", text: $(reply)})
+      let thread ← untilSome "the reply on the inviter" (messagesWith inviter contact reply)
+      IO.ofExcept do
+        let texts ← thread.mapM (fun item => stringField item "text")
+        let authors ← thread.mapM (fun item => stringField item "author")
+        requireThat "the conversation is out of order" (texts.toList == [hello, reply])
+        requireThat "the messages have the wrong authors" (authors.toList == ["me", "them"])
+
 private structure Mailbox where
   relay : String
   path : String
