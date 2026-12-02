@@ -2,11 +2,12 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 module Management where
 
-import Control.Concurrent
 import Control.Exception
 import Control.Monad
 import Data.Aeson hiding (pairs)
 import Data.IORef
+import Control.Concurrent.STM (atomically, readTVarIO)
+import Cancellation (signalCancel)
 import qualified Data.Map.Strict as M
 import Data.Maybe
 import Data.Text (Text)
@@ -194,7 +195,12 @@ control s a payload = do
 reviseCorpora :: Value -> CorporaConfig -> Validation CorporaConfig
 reviseCorpora d cfg = do
  check (get d "revision"==num (corporaRevision cfg)) 409 "Corpora changed. Read its settings again."
- forM_ [("name",200),("device",200),("scope",16000)] $ \(k,limit) -> when (has d k) $ check (case get d k of String value -> T.length (T.strip value)<=limit && (k=="scope" || not (T.null (T.strip value))); _ -> False) 400 ("Invalid "<>k)
+ let named limit value = not (T.null value) && T.length value <= limit
+     scoped value = T.length value <= maxTextLength
+     field k valid = when (has d k) $ check (case get d k of String value -> valid (T.strip value); _ -> False) 400 ("Invalid "<>k)
+ field "name" (named 200)
+ field "device" (named 200)
+ field "scope" scoped
  when (has d "archived") $ check (case get d "archived" of Bool _ -> True; _ -> False) 400 "archived must be a boolean"
  let updated=cfg
       { corporaName=if has d "name" then Just (T.strip (at d "name")) else corporaName cfg
@@ -209,7 +215,7 @@ updateCorpora s d = do
  require (not (null (keys d)) && all (`elem` ["name","device","scope","revision","archived"]) (keys d)) 400 "Unknown corpora setting"
  cfg <- corporaSettings s
  updated <- validated (reviseCorpora d cfg)
- when (boolean (get d "archived")) $ readMVar (serviceRuns s) >>= mapM_ (\r->writeIORef (runCancel r) True) . M.elems
+ when (boolean (get d "archived")) $ readTVarIO (serviceRuns s) >>= mapM_ (atomically . signalCancel . runCancel) . M.elems
  saveValue s "corpora-settings" updated
  modifyIORef' (servicePulse s) (put "running" (Bool (corporaStatus updated==Active)))
  DB.agents s >>= mapM_ (setManifests s)
@@ -242,12 +248,12 @@ lifecycle :: Service -> Value -> IO Value
 lifecycle s d = do
  request <- validated (lifecycleRequest d)
  cfg <- corporaSettings s
- runs <- readMVar (serviceRuns s)
+ runs <- readTVarIO (serviceRuns s)
  change <- validated (changeLifecycle (not (M.null runs)) request cfg)
  case change of
   LifecycleReplay -> pure ()
   LifecycleApplied updated -> do
    saveValue s "corpora-settings" updated
    modifyIORef' (servicePulse s) (put "running" (Bool (corporaStatus updated==Active)))
-   when (corporaStatus updated==Paused) $ forM_ (M.elems runs) $ \r -> writeIORef (runCancel r) True
+   when (corporaStatus updated==Paused) $ forM_ (M.elems runs) (atomically . signalCancel . runCancel)
  corporaIdentity s

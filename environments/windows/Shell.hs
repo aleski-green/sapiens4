@@ -11,7 +11,7 @@ import qualified Data.Aeson as JSON
 import Data.Bits
 import Data.IORef
 import Data.Int
-import Data.Maybe (isNothing, listToMaybe)
+import Data.Maybe (isNothing)
 import Data.Word
 import Types (readJSON, writeJSON)
 import qualified Data.Aeson.KeyMap as KM
@@ -24,6 +24,7 @@ import System.Directory (canonicalizePath, doesFileExist, doesDirectoryExist)
 import Foreign hiding (void)
 import Numeric
 import Browser
+import Endpoints (Endpoints(..), readEndpointsAt)
 import Host
 import qualified Update as Update
 import UpdatePlatform (showUpdateError)
@@ -36,13 +37,23 @@ import qualified Navigation as Navigation
 import System.Environment
 import System.FilePath
 import System.IO
-import System.Timeout (timeout)
+import qualified Clock
+import Synchronous (trySynchronous)
 import System.Process (createProcess, proc)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy as L
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+
+preferencesFlushTimeout, workspaceLoadDelay :: Clock.Duration
+preferencesFlushTimeout = Clock.seconds 10
+workspaceLoadDelay = Clock.seconds 35
+
+fileScheme :: String -> Bool
+fileScheme scheme = case scheme of
+  "file:" -> True
+  _ -> False
 
 runDesktop :: Bool -> IO ()
 runDesktop probe = withInstalledVersion $ runInBoundThread $
@@ -62,7 +73,7 @@ desktopSession :: Arena -> Bool -> [String] -> Host -> FilePath -> IO ()
 desktopSession memory probe args host configRoot = do
   void $ setDpiAwareness (-4)
   dataEnv <- lookupEnv "SAPIENS_DATA_DIR"
-  let explicit = listToMaybe [value | (key,value) <- zip args (drop 1 args), key=="--data-dir"] `mplus` dataEnv
+  let explicit = lookup "--data-dir" (zip args (drop 1 args)) `mplus` dataEnv
   saved <- try (startupDataDirectory explicit) :: IO (Either IOException (Maybe FilePath))
   shellProfile <- containedPath configRoot (configRoot </> "WebView2/Shell")
   activeRoot <- newIORef (dataDirectory host)
@@ -70,9 +81,12 @@ desktopSession memory probe args host configRoot = do
   let filePath = '/' : map (\c -> if c=='\\' then '/' else c) bootstrapPath
       fileAddress path = "file://" ++ escapeURIString (\c -> isUnreserved c || c `elem` ("/:" :: String)) ('/' : map (\c -> if c=='\\' then '/' else c) path)
       bootstrapURL = fileAddress bootstrapPath
+      localAuthority auth = null (uriRegName auth) && null (uriUserInfo auth) && null (uriPort auth)
       bootstrapSource address = case parseURI address of
-        Just uri -> uriScheme uri=="file:" && maybe True (\auth -> null (uriRegName auth) && null (uriUserInfo auth) && null (uriPort auth)) (uriAuthority uri)
-          && equalFilePath (unEscapeString $ uriPath uri) filePath && null (uriQuery uri) && null (uriFragment uri)
+        Just uri ->
+          let local = fileScheme (uriScheme uri) && maybe True localAuthority (uriAuthority uri)
+              bare = null (uriQuery uri) && null (uriFragment uri)
+          in local && bare && equalFilePath (unEscapeString $ uriPath uri) filePath
         Nothing -> False
   initialStorage <- newIORef True
   recoveryError <- newIORef (Nothing :: Maybe String)
@@ -122,15 +136,16 @@ desktopSession memory probe args host configRoot = do
         preparing <- Update.preparingUpdate
         already <- if preparing then pure True else atomicModifyIORef' updating (\old -> (True,old))
         unless already $ void $ async $ do
-          result <- Update.tryUpdate $ do
+          result <- trySynchronous $ do
             directory <- readIORef activeRoot
             let flush = do
                   nonce <- UUID.toString <$> UUID.nextRandom
                   writeIORef preferenceFlushNonce (Just nonce)
                   void (tryTakeMVar preferencesFlushed)
-                  let export = readIORef shellRef >>= mapM_ (\view -> execute memory view ("window.dispatchEvent(new CustomEvent('sapiens-preferences-flush',{detail:" ++ jsonString nonce ++ "}))") (const (pure ())))
+                  let flushScript = "window.dispatchEvent(new CustomEvent('sapiens-preferences-flush',{detail:" ++ jsonString nonce ++ "}))"
+                      export = readIORef shellRef >>= mapM_ (\view -> execute memory view flushScript (const (pure ())))
                   postUpdate hwnd export
-                  saved <- timeout 10000000 (takeMVar preferencesFlushed)
+                  saved <- Clock.within (hostPulse host) preferencesFlushTimeout (takeMVar preferencesFlushed)
                   case saved of
                     Just (Right ()) -> writeIORef preferenceFlushNonce Nothing
                     _ -> fail "Native preferences could not be saved; update cancelled."
@@ -139,6 +154,7 @@ desktopSession memory probe args host configRoot = do
               , Update.commandHost=updateCommand host
               , Update.savePreferences=flush
               , Update.stopHost=stopQuietHost host
+              , Update.handoffClock=hostPulse host
               } UpdateState.UpdateRoots {UpdateState.dataRoot=directory, UpdateState.configRoot=configRoot}
             writeIORef closing True
           let complete = case result of
@@ -166,7 +182,6 @@ desktopSession memory probe args host configRoot = do
       procedure hwnd message wparam lparam = case message of
         0x06 | wparam .&. 0xffff == 0 -> focusedWindow >>= writeIORef focusRef >> defaultProc hwnd message wparam lparam
         0x07 -> do
-          -- Reactivation otherwise focuses the outer window and drops typed input.
           dead <- readIORef closing
           unless dead $ do
             previous <- readIORef focusRef
@@ -203,13 +218,17 @@ desktopSession memory probe args host configRoot = do
           pure 0
         0x02 -> quitMessage 0 >> pure 0
         0x0111 -> case wparam .&. 0xffff of
-          101 -> void (createProcess (proc "rundll32.exe" ["url.dll,FileProtocolHandler", "https://go.microsoft.com/fwlink/p/?LinkId=2124703"])) >> pure 0
+          101 -> do
+            installer <- webView2Installer <$> readEndpointsAt (runtimeDirectory host)
+            void (createProcess (proc "rundll32.exe" ["url.dll,FileProtocolHandler", installer]))
+            pure 0
           103 -> void (sendMessage hwnd 0x10 0 0) >> pure 0
           _ -> defaultProc hwnd message wparam lparam
         0x802A -> runPending >> pure 0
         _ -> defaultProc hwnd message wparam lparam
   flip finally (stop >> closeViews) $ do
-    windowProc <- wrapWindowProc $ \hwnd message wparam lparam -> procedure hwnd message wparam lparam `catch` \(e :: SomeException) -> reportException e >> defaultProc hwnd message wparam lparam
+    windowProc <- wrapWindowProc $ \hwnd message wparam lparam ->
+      procedure hwnd message wparam lparam `catch` \(e :: SomeException) -> reportException e >> defaultProc hwnd message wparam lparam
     retain memory (freeHaskellFunPtr windowProc)
     instanceHandle <- moduleHandle nullPtr
     hwnd <- createMainWindow memory instanceHandle windowProc
@@ -240,7 +259,8 @@ desktopSession memory probe args host configRoot = do
                   Right () -> message
             writeIORef starting False
             writeIORef focusRef nullPtr
-            windowTitle label $ "Sapiens4 could not start.\n\n" ++ detail ++ "\n\nCorrect the error, close the application and relaunch.\nData: " ++ dataDirectory host
+            windowTitle label $ "Sapiens4 could not start.\n\n" ++ detail
+              ++ "\n\nCorrect the error, close the application and relaunch.\nData: " ++ dataDirectory host
             void $ showWindow label 5
             mapM_ (\button -> void (showWindow button 5)) setupButtons
           storageScript source = readIORef shellRef >>= mapM_ (\view -> execute memory view source (const $ pure ()))
@@ -274,14 +294,16 @@ desktopSession memory probe args host configRoot = do
                   begin
                 else readIORef shellRef >>= mapM_ (\view -> navigate view bootstrapURL)
             writeIORef workerRef (Just worker)
-          preferencesPath directory = configRoot </> "client-preferences" </> concatMap (\byte -> let h=showHex byte "" in replicate (2-length h) '0' ++ h) (BS.unpack $ SHA.hash $ TE.encodeUtf8 $ T.pack directory) <.> "json"
+          hexByte byte = let h=showHex byte "" in replicate (2-length h) '0' ++ h
+          preferencesPath directory =
+            configRoot </> "client-preferences" </> concatMap hexByte (BS.unpack $ SHA.hash $ TE.encodeUtf8 $ T.pack directory) <.> "json"
           savePreferences input = do
             stopped <- readIORef closing
             selection <- readIORef selectedRoot
             browser <- readIORef browserRef
             when (not stopped && isNothing selection && not (isNothing browser)) $ do
               let key=string (field "key" input); value=string (field "value" input)
-              when (DesktopStorage.validPreference (T.pack key) (T.pack value)) $ do
+              when (DesktopStorage.validPreference (DesktopStorage.Preference (T.pack key) (T.pack value))) $ do
                 directory <- readIORef activeRoot
                 values <- readIORef preferenceValues
                 let next=KM.insert (K.fromString key) (String $ T.pack value) values
@@ -304,9 +326,10 @@ desktopSession memory probe args host configRoot = do
             writeIORef selectedRoot (Just (dataDirectory selected,url))
             watchHost selected (post . current . recoverStartup)
             preparing <- Update.preparingUpdate
-            unless preparing $ async (threadDelay 35000000 >> post (current $ do
+            unless preparing $ async (Clock.after (hostPulse host) workspaceLoadDelay >> post (current $ do
               selection <- readIORef selectedRoot
-              when (selection==Just (dataDirectory selected,url)) $ recoverStartup "Your workspace did not load within 35 seconds. Your saved storage selection is unchanged.")) >>= writeIORef workerRef . Just
+              when (selection==Just (dataDirectory selected,url)) $
+                recoverStartup "Your workspace did not load within 35 seconds. Your saved storage selection is unchanged.")) >>= writeIORef workerRef . Just
             bootstrap <- readIORef shellRef >>= maybe (ioError $ userError "The application window closed.") pure
             let root = dataDirectory selected
             profile <- containedPath root (root </> "WebView2/Shell")
@@ -335,13 +358,14 @@ desktopSession memory probe args host configRoot = do
             writeIORef preferenceValues values
             oldScript <- atomicModifyIORef' preferenceScript (\old -> (Nothing,old))
             mapM_ (\identity -> withWide identity $ \name -> callPtr (core view) 28 name) oldScript
-            source <- DesktopStorage.preferenceScript (runtimeDirectory host) (T.pack url) (dataDirectory selected) (if exists then JSON.Object values else Null)
+            let saved = if exists then JSON.Object values else Null
+            source <- DesktopStorage.preferenceScript (runtimeDirectory host) (T.pack url) (dataDirectory selected) saved
             addDocumentScript memory view (T.unpack source) $ \result -> current $ do
               dead <- readIORef closing
               selection <- readIORef selectedRoot
               unless (dead || selection/=Just (dataDirectory selected,url)) $ case result of
                 Left message -> recoverStartup message
-                Right identity -> do
+                Right (ScriptId identity) -> do
                   writeIORef preferenceScript (Just identity)
                   navigate view url
           startSelected requestedChoice directory = mask $ \unmask -> do
@@ -357,7 +381,8 @@ desktopSession memory probe args host configRoot = do
                   choice <- maybe (storageChoiceForDirectory selectedDirectory) pure requestedChoice
                   let selected = host {dataDirectory=selectedDirectory}
                   guestScript <- B.readFile (runtimeDirectory host </> ".build/web/guest.js")
-                  when (B.all (`elem` (" \t\r\n" :: String)) guestScript) $ ioError $ userError "The packaged guest.js is empty. Reinstall the complete Sapiens4 app."
+                  when (B.all (`elem` (" \t\r\n" :: String)) guestScript) $
+                    ioError $ userError "The packaged guest.js is empty. Reinstall the complete Sapiens4 app."
                   url <- startHost choice selected
                   post $ installStorage selected url `catch` (\(e :: SomeException) -> recoverStartup $ storageMessage e)
               writeIORef workerRef (Just worker)
@@ -413,9 +438,9 @@ desktopSession memory probe args host configRoot = do
                 current <- getString (core view) 4
                 base <- readIORef (origin host)
                 raw <- getString event 4
-                case decodeStrict (TE.encodeUtf8 $ T.pack raw) of
-                  Nothing -> pure ()
-                  Just message
+                case eitherDecodeStrict (TE.encodeUtf8 $ T.pack raw) of
+                  Left problem -> hPutStrLn stderr ("Ignoring malformed WebView message: " ++ problem)
+                  Right message
                     | isNothing base && bootstrapSource source && bootstrapSource current ->
                         Update.preparingUpdate >>= \preparing -> unless preparing (chooseStorage message)
                     | Navigation.trusted base source && Navigation.trusted base current -> do
@@ -423,9 +448,12 @@ desktopSession memory probe args host configRoot = do
                           JSON.Object response -> do
                             expected <- readIORef preferenceFlushNonce
                             when (expected == Just (string (field "nonce" (JSON.Object response)))) $ do
+                              let validEntry (key,value) = case value of
+                                    String v -> DesktopStorage.validPreference (DesktopStorage.Preference (K.toText key) v)
+                                    _ -> False
                               saved <- try $ do
                                 values <- case KM.lookup "values" response of
-                                  Just (JSON.Object values) | all (\(key,value) -> case value of String v -> DesktopStorage.validPreference (K.toText key) v; _ -> False) (KM.toList values) -> pure values
+                                  Just (JSON.Object values) | all validEntry (KM.toList values) -> pure values
                                   _ -> fail "Invalid native preferences snapshot"
                                 directory <- readIORef activeRoot
                                 writeJSON (preferencesPath directory) values
@@ -433,12 +461,15 @@ desktopSession memory probe args host configRoot = do
                               void (tryPutMVar preferencesFlushed (saved :: Either IOException ()))
                           _ -> pure ()
                         candidate <- Update.preparingUpdate
-                        when (field "workspaceReady" message==Bool True || candidate && field "workspaceShellReady" message==Bool True) $ commitWorkspace DesktopStorage.WorkspaceReady
+                        let ready = field "workspaceReady" message==Bool True
+                            shellReady = candidate && field "workspaceShellReady" message==Bool True
+                        when (ready || shellReady) $ commitWorkspace DesktopStorage.WorkspaceReady
                         unless candidate $ case field "appUpdate" message of
                           String "check" -> void $ async $ do
                             offer <- Update.updateOffer
                             post $ reportUpdate offer
                           String "start" -> beginUpdate hwnd
+                          String other -> hPutStrLn stderr ("Ignoring unknown update command: " ++ T.unpack other)
                           _ -> pure ()
                         applyWindowTheme hwnd light dark lastTheme message
                         case field "clientPreferences" message of
@@ -490,21 +521,25 @@ desktopSession memory probe args host configRoot = do
                 active action = valid >>= flip when action
                 failed message = post $ active $ failStart message
             complete <- and <$> mapM doesFileExist [bootstrapPath, runtimeDirectory host </> ".build/bin/sapiens4.exe"]
-            if not complete then failed "Some Sapiens4 application files are missing. Extract the complete downloaded application and relaunch. Your saved data is unchanged."
+            if not complete then failed $ "Some Sapiens4 application files are missing. "
+              ++ "Extract the complete downloaded application and relaunch. Your saved data is unchanged."
             else do
               available <- try webViewRuntimeAvailable
               case available of
                 Left (e :: SomeException) -> failed (storageMessage e)
                 Right False -> post $ active $ do
-                  windowTitle label "Microsoft Edge WebView2 is required.\n\nChoose Install WebView2 to open Microsoft's official installer.\nAfter installation, close and relaunch Sapiens4."
+                  windowTitle label $ "Microsoft Edge WebView2 is required.\n\n"
+                    ++ "Choose Install WebView2 to open Microsoft's official installer.\nAfter installation, close and relaunch Sapiens4."
                   mapM_ (\button -> void (showWindow button 5)) setupButtons
                   writeIORef starting False
                 Right True -> post $ active $ do
                   timer <- async $ do
-                    threadDelay 35000000
+                    Clock.after (hostPulse host) workspaceLoadDelay
                     failed "Sapiens4 did not finish loading the storage screen within 35 seconds."
                   writeIORef workerRef (Just timer)
-                  newViewWhile valid memory hwnd shellProfile (\created -> loaded attempt (\view -> navigate view bootstrapURL) created `catch` \(e :: SomeException) -> failed (storageMessage e)) `catch` \(e :: SomeException) -> failStart (storageMessage e)
+                  newViewWhile valid memory hwnd shellProfile
+                    (\created -> loaded attempt (\view -> navigate view bootstrapURL) created `catch` \(e :: SomeException) -> failed (storageMessage e))
+                    `catch` \(e :: SomeException) -> failStart (storageMessage e)
           begin = mask_ $ do
             dead <- readIORef closing
             unless dead $ do
@@ -536,7 +571,9 @@ createMainWindow memory instanceHandle procedure = do
     retain memory (withWide "Sapiens4HaskellWindow" $ \name -> void $ unregisterClass name instanceHandle)
     (left,upper,screenWidth,screenHeight) <- workArea
     let width=min 1440 screenWidth; height=min 960 screenHeight
-    createWindow 0 className title 0x00CF0000 (left+(screenWidth-width) `div` 2) (upper+(screenHeight-height) `div` 2) width height nullPtr nullPtr instanceHandle nullPtr
+        x = left+(screenWidth-width) `div` 2
+        y = upper+(screenHeight-height) `div` 2
+    createWindow 0 className title 0x00CF0000 x y width height nullPtr nullPtr instanceHandle nullPtr
   when (hwnd == nullPtr) $ ioError $ userError "Cannot create desktop window"
   pure hwnd
 
@@ -551,7 +588,9 @@ resizeContent hwnd width height = do
     let scaled value = round (fromIntegral value * fromIntegral (max 96 dpi) / (96 :: Double)) :: Int32
         outerWidth = min screenWidth (scaled width + right-left-fromIntegral clientWidth)
         outerHeight = min screenHeight (scaled height + lower-upper-fromIntegral clientHeight)
-    void $ setWindowPos hwnd nullPtr (max workLeft $ min (workLeft+screenWidth-outerWidth) $ (left+right-outerWidth) `div` 2) (max workTop $ min (workTop+screenHeight-outerHeight) $ (upper+lower-outerHeight) `div` 2) outerWidth outerHeight 4
+        x = max workLeft $ min (workLeft+screenWidth-outerWidth) $ (left+right-outerWidth) `div` 2
+        y = max workTop $ min (workTop+screenHeight-outerHeight) $ (upper+lower-outerHeight) `div` 2
+    void $ setWindowPos hwnd nullPtr x y outerWidth outerHeight 4
 
 pumpMessages :: Arena -> IO ()
 pumpMessages memory = allocaBytes 48 $ \message -> do

@@ -1,7 +1,12 @@
 {-# LANGUAGE CPP #-}
 module Main where
 
+import Platform (ClientOS(..), nativeOS)
 import Types
+import qualified Clock
+import Admission (Start(..))
+import Data.Bool (bool)
+import Synchronous (trySynchronous)
 #if defined(mingw32_HOST_OS) || defined(darwin_HOST_OS)
 import Installation (checkCandidateData, withConfigAccess, withInstalledVersion)
 #endif
@@ -12,6 +17,7 @@ import qualified HostUpdateProtocol as Update
 import qualified Telemetry
 import Assets
 import BuildUI
+import BuildIcons
 import Computer
 import Server
 import Setup
@@ -34,10 +40,8 @@ import System.Directory
 import System.Environment
 import System.Exit
 import System.FilePath
-import System.Info
 import System.IO
 import System.Process
-import System.Timeout (timeout)
 #ifndef mingw32_HOST_OS
 import System.Posix.Signals
 #else
@@ -74,6 +78,7 @@ run args = do
  setEnv "SAPIENS_REPOSITORY" root
  case args of
   ["build-ui"] -> buildUI root
+  ["build-icons"] -> buildIcons root
   ["control",config,payload] -> jsonCommand $ do
    value <- either (failure 400 . T.pack) pure (eitherDecode (BL.fromStrict (TE.encodeUtf8 (T.pack payload))))
    require (case value of Object _ -> True; _ -> False) 400 "Expected a JSON object"
@@ -83,10 +88,19 @@ run args = do
   "control":_ -> jsonCommand (failure 400 "Usage: sapiens4 control CONFIG JSON")
   "computer":rest -> jsonCommand (computerMain root rest)
   "relay":rest -> relayMain root (normalized rest)
-  "mcp":rest -> mcpMain withInstalledVersion (option "--url" "http://127.0.0.1:4174" (normalized rest))
+  "mcp":rest -> mcpMain withInstalledVersion (option "--url" ("http://127.0.0.1:" <> show defaultPort) (normalized rest))
   ["yoke","catch-up","--from",from,"--data-dir",directory] -> jsonCommand (catchUpMain (T.pack from) directory)
   "yoke":_ -> jsonCommand (failure (H.statusCode H.badRequest400) "Usage: sapiens4 yoke catch-up --from URL --data-dir DIRECTORY")
   _ -> hostMain root (normalized args)
+defaultPort :: Int
+defaultPort = 4174
+
+opener :: String
+opener = case nativeOS of
+ MacOS -> "open"
+ Windows -> "explorer"
+ _ -> "xdg-open"
+
 jsonCommand :: IO ExitCode -> IO ()
 jsonCommand action = do
  code <- action `catch` (\(e::SomeException) -> case fromException e :: Maybe AsyncException of
@@ -108,32 +122,36 @@ repository = do
    let runtime=takeDirectory (takeDirectory (takeDirectory executable))
    assets <- doesFileExist (runtime</>"app/shell/index.html")
    canonicalizePath (if assets then runtime else if here then cwd else runtime)
+idleReportTimeout :: Clock.Duration
+idleReportTimeout = Clock.seconds 5
+
 hostMain :: FilePath -> [String] -> IO ()
 hostMain root args = do
  when ("--help" `elem` args || "-h" `elem` args) $ putStrLn "Usage: sapiens4 [--port PORT] [--data-dir DIRECTORY] [--open]" >> exitSuccess
  validated (validateOptions ["--port","--data-dir",Telemetry.startupConsentOption] ["--open","--desktop"] args)
  consent <- traverse (either (failure 400 . T.pack) pure . eitherDecode . BL.pack) (optionValue Telemetry.startupConsentOption args)
- port <- validated (parseIntegerOption "--port" "4174" args)
+ port <- validated (parseIntegerOption "--port" (show defaultPort) args)
  require (port>=0 && port<=65535) 400 "Port must be between 0 and 65535"
  directory <- externalStoragePath =<< case optionValue "--data-dir" args of
-  Just "" -> failure 400 "Data directory must not be empty"
-  Just path -> makeAbsolute path
+  Just path | null path -> failure 400 "Data directory must not be empty"
+            | otherwise -> makeAbsolute path
   Nothing -> do
    source <- doesFileExist (root</>"corpora/Main.hs")
    if source then
-    lookupEnv "SAPIENS_DATA_DIR" >>= maybe (pure (root</>".sapiens4")) (\path -> if null path then fail "SAPIENS_DATA_DIR must not be empty" else makeAbsolute path)
+    let explicit path = if null path then fail "SAPIENS_DATA_DIR must not be empty" else makeAbsolute path
+    in lookupEnv "SAPIENS_DATA_DIR" >>= maybe (pure (root</>".sapiens4")) explicit
     else defaultDataDirectory
  void (asset root "/")
  void (asset root "/workspace/app.js")
 #if defined(mingw32_HOST_OS) || defined(darwin_HOST_OS)
- preparing <- checkCandidateData directory
+ start <- bool Serving PreparingUpdate <$> checkCandidateData directory
  config <- configDirectory
  let ownConfig = withConfigAccess config
 #else
- let preparing = False
+ let start = Serving
      ownConfig = id
 #endif
- ownConfig $ bracket (startHost consent directory port preparing) hostStop $ \host -> do
+ ownConfig $ bracket (startHost consent directory port start) hostStop $ \host -> do
   let url="http://127.0.0.1:"<>show (hostPort host)<>"/workspace/"
   putStrLn ("Sapiens4: "<>url<>"\nLMDB store: "<>directory</>"corpora.lmdb")
   finished <- newEmptyMVar
@@ -144,18 +162,15 @@ hostMain root args = do
         command <- getLine
         let (verb,token) = break (==' ') command
             reply message = putStrLn ("UPDATE:" ++ token ++ " " ++ Update.renderHostReply message)
-            synchronous problem = case fromException problem :: Maybe SomeAsyncException of
-             Just _ -> Nothing
-             Nothing -> Just problem
             reportIdle action = do
-             result <- tryJust synchronous (timeout 5000000 action)
+             result <- trySynchronous (Clock.within (serviceClock (hostService host)) idleReportTimeout action)
              reply $ case result of
               Right (Just True) -> Update.Quiet
               Right (Just False) -> Update.Busy
               _ -> Update.CommandError
              commands
             finishUpdate action response after = do
-             result <- tryJust synchronous action
+             result <- trySynchronous action
              case result of
               Right () -> reply response >> after >> commands
               Left _ -> reply Update.CommandError >> shutdown
@@ -166,11 +181,11 @@ hostMain root args = do
          Just Update.PrepareReady -> finishUpdate (hostPrepareReady host) Update.Prepared (pure ())
          Just Update.Activate -> finishUpdate (hostActivate host) Update.Active $ do
           reporters <- readIORef (serviceTelemetry (hostService host))
-          void $ tryJust synchronous $ forM_ reporters $ \reporter -> Telemetry.emit reporter Telemetry.AppUpdated
+          void $ trySynchronous $ forM_ reporters $ \reporter -> Telemetry.emit reporter Telemetry.AppUpdated
          Nothing | verb == Update.hostStopLine -> shutdown
                  | otherwise -> commands
    commands `catch` \(_::IOException) -> shutdown
-  when ("--open" `elem` args) (void (createProcess (proc (if os=="darwin" then "open" else if os=="mingw32" then "explorer" else "xdg-open") [url])))
+  when ("--open" `elem` args) (void (createProcess (proc opener [url])))
   takeMVar finished
 
 parseIntegerOption :: String -> String -> [String] -> Validation Int

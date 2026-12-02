@@ -11,6 +11,7 @@ import qualified Telemetry
 
 import Control.Concurrent
 import Control.Concurrent.STM (TVar, atomically, modifyTVar')
+import Cancellation (Cancellation)
 import Control.Concurrent.Async
 import Control.Exception
 import Control.Monad
@@ -68,13 +69,31 @@ instance FromJSON ModelSelection where
    provider <- o .: "provider"
    model <- o .: "model"
    effort <- o .: "effort"
-   unless (not (T.null provider) && T.length provider <= 80 && not (T.null model) && T.length model <= 200 && T.length effort <= 80) $ fail "Choose a model and effort"
+   let providerValid = not (T.null provider) && T.length provider <= 80
+       modelValid = not (T.null model) && T.length model <= 200
+   unless (providerValid && modelValid && T.length effort <= 80) $ fail "Choose a model and effort"
    pure (ModelSelection (ProviderId provider) model effort)) value
 instance ToJSON ModelSelection where
  toJSON choice = obj [("provider",str (providerName (selectionProvider choice))),("model",str (selectionModel choice)),("effort",str (selectionEffort choice))]
 
-data Run = Run { runOwner :: AgentId, runId :: RunId, runSlot :: Int, runCancel :: IORef Bool, runProcess :: MVar (Maybe ProcessHandle), runActivity :: IORef Value, runDeadline :: Word64, runModelConfig :: ModelSelection }
-data Service = Service { serviceAdmission :: Admission, serviceRoot :: FilePath, repositoryRoot :: FilePath, serviceGuard :: MVar (), serviceFileLock :: FileLock, serviceStopping :: IORef Bool, serviceWorker :: MVar (Maybe (Async ())), serviceRuns :: MVar (Map RunId Run), serviceLease :: IORef (Maybe (AgentId, RunId)), serviceEndpoint :: IORef Text, servicePulse :: IORef Value, serviceActors :: MVar (Map ThreadId (Text,Maybe Text)), serviceStore :: A.Store, serviceClock :: Clock.Clock
+data Run = Run
+ { runOwner :: AgentId, runId :: RunId, runSlot :: Int, runCancel :: Cancellation, runProcess :: MVar (Maybe ProcessHandle)
+ , runActivity :: IORef Value, runDeadline :: Word64, runModelConfig :: ModelSelection }
+data Service = Service
+  { serviceAdmission :: Admission
+  , serviceRoot :: FilePath
+  , repositoryRoot :: FilePath
+  , serviceGuard :: MVar ()
+  , serviceFileLock :: FileLock
+  , serviceStopping :: IORef Bool
+  , serviceWorker :: MVar (Maybe (Async ()))
+  , serviceRuns :: TVar (Map RunId Run)
+  , serviceLease :: IORef (Maybe (AgentId, RunId))
+  , serviceEndpoint :: IORef Text
+  , servicePulse :: IORef Value
+  , serviceActors :: MVar (Map ThreadId (Text,Maybe Text))
+  , serviceStore :: A.Store
+  , serviceClock :: Clock.Clock
  , serviceRevision :: TVar Integer, updateSubscribers :: TVar Int, snapshotFiles :: IORef (Set FilePath)
  , serviceVoicePieces :: IORef (Map (Text,Text) Word64)
  , serviceTelemetry :: IORef (Maybe Telemetry.Telemetry), serviceCorporaId :: Text }
@@ -87,7 +106,6 @@ emitTelemetry s event = do
 notifyChange :: Service -> IO ()
 notifyChange s = afterCommit s $ atomically $ modifyTVar' (serviceRevision s) (+1)
 
--- Pure validation retains the HTTP error contract; adapters choose when to throw.
 type Validation a = Either APIError a
 check :: Bool -> Int -> Text -> Validation ()
 check predicate code message = if predicate then Right () else Left (APIError code message)
@@ -141,9 +159,11 @@ atomicBytes p bytes = do
    require (fd >= 0) 500 "Cannot open durable temporary file"
    code <- syncCommit fd
    require (code == 0) 500 "Cannot synchronize temporary file"
-  let replace attempt = renameFile f p `catch` \(e::IOException) ->
-       if isPermissionError e && attempt < (100::Int) then threadDelay 10000 >> replace (attempt+1) else throwIO e
-  replace 0
+  let attempts = 4 :: Int
+      publish clock attempt = renameFile f p `catch` \(e::IOException) ->
+       if isPermissionError e && attempt < attempts then Clock.nextTick clock >> publish clock (attempt+1) else throwIO e
+  renameFile f p `catch` \(e::IOException) ->
+   if isPermissionError e then bracket Clock.start Clock.stop (\clock -> publish clock 1) else throwIO e
 #else
   fd <- Posix.handleToFd h
   Posix.fileSynchronise fd `finally` Posix.closeFd fd
@@ -170,10 +190,12 @@ loadValue :: FromJSON a => Service -> Text -> a -> IO a
 loadValue s key def = A.getValue (serviceStore s) key >>= maybe (pure def) (decodeValue 500)
 saveValue :: ToJSON a => Service -> Text -> a -> IO ()
 saveValue s key = A.putValue (serviceStore s) key . toJSON
-readArchive :: Service -> Text -> Text -> IO Value
-readArchive s a key = loadValue s ("audit/"<>a<>"/"<>key) empty
-writeArchive :: Service -> Text -> Text -> Value -> IO ()
-writeArchive s a key = saveValue s ("audit/"<>a<>"/"<>key)
+data ArchiveKey = ArchiveKey Text Text
+
+readArchive :: Service -> ArchiveKey -> IO Value
+readArchive s (ArchiveKey a key) = loadValue s ("audit/"<>a<>"/"<>key) empty
+writeArchive :: Service -> ArchiveKey -> Value -> IO ()
+writeArchive s (ArchiveKey a key) = saveValue s ("audit/"<>a<>"/"<>key)
 afterCommit :: Service -> IO () -> IO ()
 afterCommit = A.afterCommit . serviceStore
 modifyState :: Service -> Text -> (Value -> Value) -> IO ()
@@ -202,4 +224,5 @@ currentActor s = do
  fromMaybe ("admin",Nothing) . M.lookup thread <$> readMVar (serviceActors s)
 
 admitted :: Service -> Bool -> IO a -> IO a
-admitted s write action = withAdmission (serviceAdmission s) write action >>= maybe (failure 503 "Application update in progress; work admission is closed") pure
+admitted s write action =
+ withAdmission (serviceAdmission s) write action >>= maybe (failure 503 "Application update in progress; work admission is closed") pure

@@ -1,6 +1,6 @@
 module Update
  ( UpdateBusy(..), UpdateHandoff(..), updateAndRestart, updateMode
- , candidateReady, reportCandidateFailure, preparingUpdate, tryUpdate, sendUpdateCommand
+ , candidateReady, reportCandidateFailure, preparingUpdate, sendUpdateCommand
  , UpdateNotice(..), updateOffer, renderUpdateNotice
  ) where
 
@@ -26,17 +26,15 @@ import System.Environment
 import System.Exit (exitFailure)
 import System.FilePath
 import System.IO
-import System.Timeout (timeout)
+import qualified Clock
 import UpdateState
+import Synchronous (trySynchronous)
+import Endpoints (Endpoints(..), readEndpointsAt)
 import UpdatePlatform
 import UpdateBackup
 import Installation
 import HostUpdateProtocol
 
-tryUpdate :: IO a -> IO (Either SomeException a)
-tryUpdate = tryJust $ \problem -> case fromException problem :: Maybe SomeAsyncException of
- Just _ -> Nothing
- Nothing -> Just problem
 
 candidateReady :: (HostCommand -> IO (Maybe HostReply)) -> IO ()
 candidateReady send = do
@@ -99,8 +97,8 @@ data UpdateBusy = UpdateBusy deriving Show
 instance Exception UpdateBusy where
  displayException _ = "Sapiens is busy. Finish accepted work before updating."
 
-sendUpdateCommand :: MVar () -> Handle -> Chan String -> Async () -> HostCommand -> IO (Maybe HostReply)
-sendUpdateCommand commandLock input replies reader command = withMVar commandLock $ \_ -> do
+sendUpdateCommand :: Clock.Clock -> MVar () -> Handle -> Chan String -> Async () -> HostCommand -> IO (Maybe HostReply)
+sendUpdateCommand clock commandLock input replies reader command = withMVar commandLock $ \_ -> do
  token <- show . hashUnique <$> newUnique
  hPutStrLn input (renderHostCommand command ++ " " ++ token)
  hFlush input
@@ -110,7 +108,7 @@ sendUpdateCommand commandLock input replies reader command = withMVar commandLoc
      response = race (waitCatch reader) awaitReply
  outcome <- case command of
   PrepareReady -> Just <$> response
-  _ -> timeout 15000000 response
+  _ -> Clock.within clock hostReplyTimeout response
  case outcome of
   Just (Right reply) -> pure (parseHostReply reply)
   Just (Left _) -> fail "Application server exited during update coordination"
@@ -121,6 +119,7 @@ data UpdateHandoff = UpdateHandoff
  , commandHost :: HostCommand -> IO (Maybe HostReply)
  , savePreferences :: IO ()
  , stopHost :: IO ()
+ , handoffClock :: Clock.Clock
  }
 
 updateAndRestart :: UpdateHandoff -> UpdateRoots -> IO ()
@@ -132,14 +131,15 @@ updateAndRestart handoff directories = do
   next <- freshVersion
   handoffStarted <- newIORef False
   result <- try $ do
-   unmask (requestUpdate root owner next)
-   withCandidate (versionExecutable root owner) ["--update-coordinate",versionName next,dataRoot directories,configRoot directories] [] $ \coordinator -> do
+   unmask (requestUpdate (handoffClock handoff) root owner next)
+   let coordinate = ["--update-coordinate",versionName next,dataRoot directories,configRoot directories]
+   withCandidate (handoffClock handoff) (versionExecutable root owner) coordinate [] $ \coordinator -> do
     let quiet = requireIdle Quiesce "Sapiens could not pause safely. Update cancelled."
     (do
       unmask $ do
        showPreparing handoff
-       await 15 coordinator CoordinatorListening
-       (quiet >> savePreferences handoff) `onException` void (tryUpdate (commandHost handoff Resume))
+       await listenTimeout coordinator CoordinatorListening
+       (quiet >> savePreferences handoff) `onException` void (trySynchronous (commandHost handoff Resume))
        stopHost handoff
       candidateOwnership coordinator True)
      `onException` candidateOwnership coordinator False
@@ -157,8 +157,8 @@ updateAndRestart handoff directories = do
   Just Busy -> throwIO UpdateBusy
   _ -> fail message
 
-requestUpdate :: FilePath -> Version -> Version -> IO ()
-requestUpdate root owner next = mask $ \restore -> do
+requestUpdate :: Clock.Clock -> FilePath -> Version -> Version -> IO ()
+requestUpdate clock root owner next = mask $ \restore -> do
  result <- try $ restore $ do
   validatePath (root </> "versions")
   manager <- newManager tlsManagerSettings
@@ -169,7 +169,7 @@ requestUpdate root owner next = mask $ \restore -> do
    in loop
   validatePath payload
   verifyPayloadDigest (releaseDigest release) payload
-  stagePayload (versionExecutable root owner) payload (versionPath root next)
+  stagePayload clock (versionExecutable root owner) payload (versionPath root next)
   staged <- installedVersion root next
   unless (staged == releaseVersion release) (fail "Update payload version differs from the release tag")
  case result of
@@ -199,7 +199,7 @@ renderUpdateNotice notice = case notice of
 
 updateOffer :: IO UpdateNotice
 updateOffer = do
- result <- tryUpdate $ do
+ result <- trySynchronous $ do
   (root,owner) <- installed
   manager <- newManager tlsManagerSettings
   discoverRelease manager root owner
@@ -212,20 +212,18 @@ installedVersion root version =
 discoverRelease :: Manager -> FilePath -> Version -> IO Release
 discoverRelease manager root owner = do
  installedRelease <- installedVersion root owner
- request <- parseRequest ("https://api.github.com/repos/" ++ releaseRepository ++ "/releases/latest")
+ endpoints <- readEndpointsAt (versionRuntime root owner)
+ request <- parseRequest (releaseFeed endpoints)
  body <- responseBody <$> httpLbs request {requestHeaders=[("User-Agent","Sapiens4-Updater"),("Accept","application/vnd.github+json")]} manager
  feed <- either fail pure (eitherDecode body)
- either throwIO pure (selectRelease installedRelease payloadName feed)
+ either throwIO pure (selectRelease endpoints installedRelease payloadName feed)
 
-releaseRepository :: String
-releaseRepository = "aleski-green/sapiens4"
-
-selectRelease :: ReleaseVersion -> String -> ReleaseFeed -> Either ReleaseError Release
-selectRelease installedRelease platformPayload (ReleaseFeed tag assets) = do
+selectRelease :: Endpoints -> ReleaseVersion -> String -> ReleaseFeed -> Either ReleaseError Release
+selectRelease endpoints installedRelease platformPayload (ReleaseFeed tag assets) = do
  available <- parseReleaseVersion tag
  unless (available > installedRelease) (Left AlreadyUpToDate)
  asset <- maybe (Left MissingPlatformPayload) Right (find ((== platformPayload) . assetName) assets)
- let expectedURL = "https://github.com/" ++ releaseRepository ++ "/releases/download/" ++ T.unpack tag ++ "/" ++ platformPayload
+ let expectedURL = releaseDownloads endpoints ++ "/" ++ T.unpack tag ++ "/" ++ platformPayload
  unless (assetURL asset == expectedURL) (Left UnexpectedDownloadOrigin)
  case assetDigest asset >>= stripPrefix "sha256:" >>= parseSha256 of
   Just digest -> Right (Release available expectedURL digest)
@@ -280,7 +278,7 @@ updateMode args = case args of
  ["--update-recover"] -> report (coordinate RecoverOrLaunch) >> pure True
  _ -> pure False
  where
- report action = tryUpdate action >>= either (\problem -> showUpdateError (displayException problem) >> exitFailure) pure
+ report action = trySynchronous action >>= either (\problem -> showUpdateError (displayException problem) >> exitFailure) pure
 
 data Dispatch = Running | Launch Version | Recover
 
@@ -289,7 +287,10 @@ discard paths = forM_ paths $ \path ->
  (pathPresent path >>= flip when (removePathForcibly path)) `catch` \(_::IOException) -> pure ()
 
 coordinate :: CoordinatorIntent -> IO ()
-coordinate intent = do
+coordinate intent = bracket Clock.start Clock.stop $ \clock -> coordinateWith clock intent
+
+coordinateWith :: Clock.Clock -> CoordinatorIntent -> IO ()
+coordinateWith clock intent = do
  (root,owner) <- installed
  dispatch <- bracket (acquire root) releaseLease $ \lease -> do
   state <- readUpdateState root
@@ -305,11 +306,11 @@ coordinate intent = do
     nonce <- freshAttemptId
     let backup = backupPath root nonce
         discardUnpublished = do
-         decision <- tryUpdate (readUpdateState root)
+         decision <- trySynchronous (readUpdateState root)
          case decision of
           Right (Settled unchanged) | unchanged == selected -> discard [versionPath root next,backup]
           _ -> pure ()
-    result <- tryUpdate $ flip onException discardUnpublished $ do
+    result <- trySynchronous $ flip onException discardUnpublished $ do
      originalData <- canonicalizePath (dataRoot directories)
      originalConfig <- canonicalizePath (configRoot directories)
      let originalRoots = UpdateRoots {dataRoot=originalData, configRoot=originalConfig}
@@ -329,7 +330,7 @@ coordinate intent = do
        writeUpdateState root (Pending pending)
        pure pending
       downgradeLease lease
-      runCandidate root saved
+      runCandidate clock root saved
     case result of
      Right () -> do
       forM_ (previous selected) $ \old ->
@@ -342,12 +343,13 @@ coordinate intent = do
  case dispatch of
   Running -> pure ()
   Launch version -> launchVersion root version []
-  Recover -> coordinate RecoverOrLaunch
+  Recover -> coordinateWith clock RecoverOrLaunch
  where
  acquire root = case intent of
   StartStaged {} -> acquireLease (leasePath root) True
   RecoverOrLaunch -> acquireLease (leasePath root) True `catch` \(problem::IOException) ->
-   fail ("Recovery is deferred until Sapiens releases the installation lease. Close Sapiens and relaunch from its installed shortcut. " ++ displayException problem)
+   fail ("Recovery is deferred until Sapiens releases the installation lease. "
+    ++ "Close Sapiens and relaunch from its installed shortcut. " ++ displayException problem)
 
 afterCandidateFailure :: Version -> SomeException -> UpdateState -> Either SomeException Dispatch
 afterCandidateFailure next problem state = case state of
@@ -357,7 +359,8 @@ afterCandidateFailure next problem state = case state of
  Pending _ | Just (_::CandidateNotJoined) <- fromException problem -> Left problem
  Pending _ -> Right Recover
  where
- committedError = "The update was committed, but activation failed. Quit Sapiens, then open it from the installed shortcut to start the selected version. " ++ displayException problem
+ committedError = "The update was committed, but activation failed. "
+  ++ "Quit Sapiens, then open it from the installed shortcut to start the selected version. " ++ displayException problem
 
 commitSelection :: PendingUpdate -> UpdateState -> Maybe Selection
 commitSelection expected observed = do
@@ -365,25 +368,32 @@ commitSelection expected observed = do
  let retained = Previous (current (original expected)) (attempt expected) (backupDigest expected)
  pure (Selection (target expected) (Just retained))
 
-runCandidate :: FilePath -> PendingUpdate -> IO ()
-runCandidate root pending = mask $ \restore -> withCandidate (versionExecutable root (target pending)) []
- [("SAPIENS_UPDATE_ATTEMPT",attemptName (attempt pending)),("SAPIENS_DATA_DIR",dataRoot (roots pending)),("SAPIENS_CONFIG_DIR",configRoot (roots pending))] $ \candidate -> do
+runCandidate :: Clock.Clock -> FilePath -> PendingUpdate -> IO ()
+runCandidate clock root pending = mask $ \restore -> withCandidate clock (versionExecutable root (target pending)) []
+ [ ("SAPIENS_UPDATE_ATTEMPT",attemptName (attempt pending)),("SAPIENS_DATA_DIR",dataRoot (roots pending))
+ , ("SAPIENS_CONFIG_DIR",configRoot (roots pending)) ] $ \candidate -> do
   (do
-   restore (await (60 * 60) candidate CandidateReady)
+   restore (await readyTimeout candidate CandidateReady)
    alive <- candidateAlive candidate
    unless alive (fail "Candidate exited before commit")
    state <- readUpdateState root
    selection <- maybe (fail "Update decision changed before Ready") pure (commitSelection pending state)
    writeUpdateState root (Settled selection)
    candidateOwnership candidate True)
-   `onException` (tryUpdate (candidateOwnership candidate False) >>= either (throwIO . CandidateNotJoined) pure)
+   `onException` (trySynchronous (candidateOwnership candidate False) >>= either (throwIO . CandidateNotJoined) pure)
   restore $ do
    sendCandidate candidate (renderCoordinatorMessage Commit)
-   await 60 candidate CandidateActive
+   await activeTimeout candidate CandidateActive
 
-await :: Int -> Candidate -> Milestone -> IO ()
-await seconds candidate milestone =
- timeout (seconds * 1000000) loop >>= maybe (fail ("Timed out waiting for " ++ expected)) pure
+hostReplyTimeout, listenTimeout, readyTimeout, activeTimeout :: Clock.Duration
+hostReplyTimeout = Clock.seconds 15
+listenTimeout = Clock.seconds 15
+readyTimeout = Clock.seconds 3600
+activeTimeout = Clock.seconds 60
+
+await :: Clock.Duration -> Candidate -> Milestone -> IO ()
+await limit candidate milestone =
+ Clock.within (candidateClock candidate) limit loop >>= maybe (fail ("Timed out waiting for " ++ expected)) pure
  where
  expected = renderMilestone milestone
  loop = do

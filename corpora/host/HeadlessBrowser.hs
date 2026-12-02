@@ -1,5 +1,6 @@
-module HeadlessBrowser (startHeadlessBrowser) where
+module HeadlessBrowser (startHeadlessBrowser, configuredBrowser) where
 
+import Platform (ClientOS(..), nativeOS)
 import BrowserCrypto (BrowserCrypto, awaitBrowser, awaitNoBrowser)
 import Onboarding (withOwnedProcess)
 import Control.Concurrent.Async (asyncWithUnmask, cancel, race)
@@ -24,6 +25,9 @@ browserSetting = maybe Discover fromValue
    | null value = Discover
    | otherwise = fromMaybe (Configured value) (lookup value keywords)
   keywords = [("off", Disabled)]
+
+configuredBrowser :: IO (Maybe FilePath)
+configuredBrowser = lookupEnv "SAPIENS_HEADLESS_BROWSER" >>= findBrowser . browserSetting
 
 startHeadlessBrowser :: BrowserCrypto -> Int -> IO (IO ())
 startHeadlessBrowser crypto port = do
@@ -102,7 +106,7 @@ runBrowser crypto browser profile port = do
 
 browserCommand :: FilePath -> [String] -> CreateProcess
 browserCommand browser args
- | os == "mingw32" = proc browser args
+ | nativeOS == Windows = proc browser args
  | otherwise = proc "/bin/sh" (["-c", stopWithHost, browser] <> args)
 
 stopWithHost :: String

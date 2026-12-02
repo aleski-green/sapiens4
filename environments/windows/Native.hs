@@ -172,7 +172,6 @@ guardCallback action = (action >> pure 0) `catch` \(e :: SomeException) -> repor
 
 reportException :: SomeException -> IO ()
 reportException e = hPutStrLn stderr (displayException e) `catch` \(_ :: IOException) ->
-  -- A GUI launch may have no stderr; never let logging escape a native callback.
   withWide (displayException e) debugString
 
 onEvent :: Arena -> Object -> Int -> String -> (Object -> IO ()) -> IO ()
@@ -201,7 +200,8 @@ webViewRuntimeAvailable = bracket webViewLoader (void . freeLibrary) $ \loader -
     result <- availableBrowserVersion entry nullPtr version
     value <- peek version
     versionText <- if value==nullPtr then pure "" else readWide value `finally` coFree value
-    pure (result >= 0 && not (null versionText) && all (\c -> c `elem` ['0'..'9'] || c=='.') versionText)
+    let versionCharacter c = c `elem` ['0'..'9'] || c=='.'
+    pure (result >= 0 && not (null versionText) && all versionCharacter versionText)
 
 newView :: Arena -> Window -> String -> (Either String View -> IO ()) -> IO ()
 newView = newViewWhile (pure True)
@@ -227,7 +227,6 @@ newViewWhile active arena parent profile done = do
   environment <- completion arena "{4E8A3389-C9D8-4BD2-B6B5-124FEE6CC14D}" $ \result env -> do
     valid <- active
     when valid $ if result < 0 || env == nullPtr then done (Left $ "Cannot initialize WebView2 Runtime: " ++ show result) else do
-      -- Give each view its own child window so guest panes can sit above the shell.
       child <- withWide "STATIC" $ \className -> withWide "" $ \title ->
         createWindow 0 className title 0x56000000 0 0 0 0 parent nullPtr nullPtr nullPtr
       when (child == nullPtr) $ ioError $ userError "Cannot create browser container"
@@ -238,7 +237,10 @@ newViewWhile active arena parent profile done = do
       modifyIORef' entries (ArenaEntry ((||) <$> ((== nullPtr) <$> readIORef pendingChild) <*> (not <$> active)) discardChild :)
       ready <- completion arena "{6C4819F3-C9B7-4260-8127-C9F5BDE7F68C}" $ \code ctrl -> do
         valid <- active
-        if not valid then (when (ctrl /= nullPtr) $ call0 ctrl 24) `finally` discardChild else if code < 0 || ctrl == nullPtr then discardChild >> done (Left $ "Cannot create browser view: " ++ show code) else do
+        let failedView = code < 0 || ctrl == nullPtr
+        if not valid then (when (ctrl /= nullPtr) $ call0 ctrl 24) `finally` discardChild
+        else if failedView then discardChild >> done (Left $ "Cannot create browser view: " ++ show code)
+        else do
           addRef ctrl
           web <- getValue ctrl 25 `onException` (release ctrl >> discardChild)
           writeIORef pendingChild nullPtr
@@ -270,15 +272,15 @@ execute arena view script done = do
     when (result >= 0) $ readWide (castPtr output) >>= done
   (withWide script $ \source -> call2 (core view) 29 source handler) `finally` release handler
 
-addDocumentScript :: Arena -> View -> String -> (Either String String -> IO ()) -> IO ()
+newtype ScriptId = ScriptId String
+
+addDocumentScript :: Arena -> View -> String -> (Either String ScriptId -> IO ()) -> IO ()
 addDocumentScript arena view source done = do
   handler <- completion arena "{B99369F3-9B11-47B5-BC6F-8E7895FCEA17}" $ \result identity ->
     if result < 0 then done (Left "Could not restore workspace preferences.")
-    else readWide (castPtr identity) >>= done . Right
+    else readWide (castPtr identity) >>= done . Right . ScriptId
   (withWide source $ \script -> call2 (core view) 27 script handler) `finally` release handler
 
--- Ask the engine for the committed frame's URL and MIME type. Guest script
--- cannot override this result. An unsupported or failed query leaves the tab live.
 frameTree :: Arena -> View -> (String -> IO ()) -> IO ()
 frameTree arena view done =
   bracket (completion arena "{5C4889F0-5EF6-4C5A-952C-D8F1B92D0574}" receive) release $ \handler ->

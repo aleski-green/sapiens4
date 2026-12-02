@@ -8,15 +8,73 @@ import Sapiens.Domain as X
 import Foreign.Object as O
 import Sapiens.Data as D
 
-data Field = Name | Role | Manager | Description | Lead | Title | Body | Assignee | State | Value | Node | Path | Content | Scope | Message | Connection | Invitation | Code | Pending | Link | Expiration | Qr | Accepted | Archived | ShowLink
+data Field
+  = Name | Role | Manager | Description | Lead | Title | Body | Assignee | State | Value | Node | Path | Content
+  | Scope | Message | Connection | Invitation | Code | Pending | Link | Expiration | Qr | Accepted | Archived | ShowLink
 derive instance eqField :: Eq Field
 
 type Fields =
-  { name :: String, role :: String, manager :: String, description :: String, lead :: String, title :: String, body :: String, assignee :: String, state :: String, value :: String, node :: String, path :: String, content :: String, scope :: String, message :: String, connection :: String, invitation :: String, code :: String, pending :: String, link :: String, expiration :: String, qr :: String, accepted :: String, archived :: String, showLink :: String, members :: Array String, revision :: Number, scanning :: Boolean, dates :: O.Object String }
+    { name :: String
+    , role :: String
+    , manager :: String
+    , description :: String
+    , lead :: String
+    , title :: String
+    , body :: String
+    , assignee :: String
+    , state :: String
+    , value :: String
+    , node :: String
+    , path :: String
+    , content :: String
+    , scope :: String
+    , message :: String
+    , connection :: String
+    , invitation :: String
+    , code :: String
+    , pending :: String
+    , link :: String
+    , expiration :: String
+    , qr :: String
+    , accepted :: String
+    , archived :: String
+    , showLink :: String
+    , members :: Array String
+    , revision :: Number
+    , scanning :: Boolean
+    , dates :: O.Object String }
 
 decode :: Json -> Fields
 decode value =
-  { name: D.s "name" value, role: D.s "role" value, manager: D.s "manager" value, description: D.s "description" value, lead: D.s "lead" value, title: D.s "title" value, body: D.s "body" value, assignee: D.s "assignee" value, state: D.s "state" value, value: D.s "value" value, node: D.s "node" value, path: D.s "path" value, content: D.s "content" value, scope: D.s "scope" value, message: D.s "message" value, connection: D.s "connection" value, invitation: D.s "invitation" value, code: D.s "code" value, pending: D.s "pending" value, link: D.s "link" value, expiration: D.s "expiration" value, qr: D.s "qr" value, accepted: D.s "accepted" value, archived: D.s "archived" value, showLink: D.s "showLink" value, members:D.strings $ D.get "members" value, revision:D.n "revision" value, scanning:D.b "scanning" value, dates:D.objectStrings $ D.get "dates" value }
+    { name: D.s "name" value
+    , role: D.s "role" value
+    , manager: D.s "manager" value
+    , description: D.s "description" value
+    , lead: D.s "lead" value
+    , title: D.s "title" value
+    , body: D.s "body" value
+    , assignee: D.s "assignee" value
+    , state: D.s "state" value
+    , value: D.s "value" value
+    , node: D.s "node" value
+    , path: D.s "path" value
+    , content: D.s "content" value
+    , scope: D.s "scope" value
+    , message: D.s "message" value
+    , connection: D.s "connection" value
+    , invitation: D.s "invitation" value
+    , code: D.s "code" value
+    , pending: D.s "pending" value
+    , link: D.s "link" value
+    , expiration: D.s "expiration" value
+    , qr: D.s "qr" value
+    , accepted: D.s "accepted" value
+    , archived: D.s "archived" value
+    , showLink: D.s "showLink" value
+    , members:D.strings $ D.get "members" value
+    , revision:D.n "revision" value
+    , scanning:D.b "scanning" value
+    , dates:D.objectStrings $ D.get "dates" value }
 
 name :: Field -> String
 name = case _ of
@@ -107,7 +165,7 @@ member id checked form = form {members=if checked then A.nub $ A.snoc form.membe
 
 type Prompt = {node :: String, path :: String, content :: String}
 type Relay = {id :: String, name :: String, address :: String, archived :: Boolean, available :: Boolean, beta :: Boolean}
-type Relays = {servers :: Array Relay, selected :: String, revision :: Number, beta_accepted :: Boolean}
+type Relays = {servers :: Array Relay, selected :: String, revision :: Number, beta_accepted :: Boolean, guide :: String}
 type Device = {name :: String, platform :: String, client :: String}
 type Confirmation = {confirmation_code :: String, peer :: String}
 type PairStatus = {available :: Boolean, paired :: Boolean, enabled :: Boolean, invitation :: X.Invitation, pending :: Maybe Confirmation, device :: Device, paired_at :: Number, last_connected_at :: Number, error :: String}
@@ -120,7 +178,9 @@ derive instance eqContent :: Eq Content
 type ModelChoice = {provider :: String, model :: String, effort :: String}
 type CatalogModel = {model :: String, label :: String, isDefault :: Boolean, defaultEffort :: String, efforts :: Array String}
 type ModelProvider = {id :: String, name :: String, recommended :: ModelChoice, models :: Array CatalogModel}
-type ModelDraft = {providers :: Array ModelProvider, defaults :: ModelChoice, overrides :: O.Object ModelChoice, loaded :: Boolean, revision :: Number, saved :: Json}
+type ModelDraft =
+  { providers :: Array ModelProvider, defaults :: ModelChoice, overrides :: O.Object ModelChoice
+  , loaded :: Boolean, revision :: Number, saved :: Json }
 data ModelTarget = CorporaDefault | SapiOverride String
 data ModelEdit = InheritDefault | ChooseProvider String | ChooseModel String | ChooseEffort String
 
@@ -132,10 +192,12 @@ modelProviders value = map provider $ D.rows "providers" value
   where
   provider row = {id:D.s "id" row,name:D.s "name" row,recommended:choice (D.get "recommended" row),models:map model $ D.rows "models" row}
   choice raw = {provider:D.s "provider" raw,model:D.s "model" raw,effort:D.s "effort" raw}
-  model row = {model:D.s "model" row,label:D.s "displayName" row,isDefault:D.b "isDefault" row,defaultEffort:D.s "defaultReasoningEffort" row,efforts:D.strings $ D.get "efforts" row}
+  model row =
+    { model:D.s "model" row, label:D.s "displayName" row, isDefault:D.b "isDefault" row
+    , defaultEffort:D.s "defaultReasoningEffort" row, efforts:D.strings $ D.get "efforts" row }
 
 catalogModels :: ModelDraft -> String -> Array CatalogModel
-catalogModels draft provider = fromMaybe [] $ _.models <$> A.find ((_ == provider) <<< _.id) draft.providers
+catalogModels draft provider = A.concatMap _.models $ A.filter ((_ == provider) <<< _.id) draft.providers
 
 catalogModel :: ModelDraft -> ModelChoice -> Maybe CatalogModel
 catalogModel draft choice = A.find ((_ == choice.model) <<< _.model) $ catalogModels draft choice.provider
@@ -155,7 +217,9 @@ modelDraftChanged :: ModelDraft -> Boolean
 modelDraftChanged draft = modelDraftPayload draft /= draft.saved
 
 savedModelDraft :: Json -> ModelDraft -> ModelDraft
-savedModelDraft value draft = draft {defaults=choice (D.get "defaults" value),overrides=map choice $ fromMaybe O.empty $ toObject $ D.get "overrides" value,revision=D.n "revision" value,saved=value,loaded=true}
+savedModelDraft value draft = draft
+  { defaults=choice (D.get "defaults" value), overrides=map choice $ fromMaybe O.empty $ toObject $ D.get "overrides" value
+  , revision=D.n "revision" value, saved=value, loaded=true }
   where
   choice raw = {provider:D.s "provider" raw,model:D.s "model" raw,effort:D.s "effort" raw}
 
@@ -198,12 +262,14 @@ relay :: Json -> Relay
 relay row = {id:D.s "id" row,name:D.s "name" row,address:D.s "address" row,archived:D.b "archived" row,available:D.b "available" row,beta:D.b "beta" row}
 
 relayRegistry :: Json -> Content
-relayRegistry value = RelayRegistry {servers:map relay $ D.rows "servers" value,selected:D.s "selected" value,revision:D.n "revision" value,beta_accepted:D.b "beta_accepted" value}
+relayRegistry value = RelayRegistry
+  {servers:map relay $ D.rows "servers" value,selected:D.s "selected" value,revision:D.n "revision" value
+  ,beta_accepted:D.b "beta_accepted" value,guide:D.s "guide" value}
 
 relays :: Content -> Relays
 relays = case _ of
   RelayRegistry value -> value
-  _ -> {servers:[],selected:"",revision:0.0,beta_accepted:false}
+  _ -> {servers:[],selected:"",revision:0.0,beta_accepted:false,guide:""}
 
 pairStatus :: Json -> PairStatus
 pairStatus value =
@@ -228,8 +294,6 @@ savedPrompt node path text = case _ of
   Prompts rows -> Prompts $ map (\p -> if p.node == node then p {content=text,path=path} else p) rows
   other -> other
 
--- Relay connection documents and mutations are opaque wire payloads. UI state
--- carries their typed identity/context, while the host validates their schema.
 data Context
   = NoRecord
   | EntityRecord X.Entity

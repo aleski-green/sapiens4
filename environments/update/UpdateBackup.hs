@@ -42,7 +42,6 @@ backupRoots destination = UpdateRoots {dataRoot=destination </> "0", configRoot=
 managedChildren :: FilePath -> IO [FilePath]
 managedChildren root = do
  validatePath root
- -- The registry can be SQLite-era JSON or current LMDB during an upgrade.
  saved <- Migrations.readRegistry root
  names <- maybe (pure []) (either fail pure . parseEither registry) saved
  forM names $ \name -> case canonicalUUID name of
@@ -137,7 +136,8 @@ inventories resolve live source = do
      locks = map (makeRelative dataPath . (</> "host.lock")) corpora
      relative child = if child == dataPath then "" else makeRelative dataPath child
      profiles = [relative child </> profile | child <- corpora,
-       profile <- reservationName:"corpora.lmdb.lock":"corpora.lmdb-lock":"corpora.lmdb.migration.lock":"corpora.lmdb.migrating.lock":"corpora.lmdb.migrating-lock":profileExclusions]
+       profile <- reservationName : storeLocks ++ profileExclusions]
+     storeLocks = ["corpora.lmdb.lock","corpora.lmdb-lock","corpora.lmdb.migration.lock","corpora.lmdb.migrating.lock","corpora.lmdb.migrating-lock"]
      configExcluded = configOwnerName:configWriterLockName:profileExclusions
  skippedData <- resolve dataPath (locks ++ profiles)
  savedData <- Inventory (dataRoot live) locks profiles <$> inventory dataPath skippedData

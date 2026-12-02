@@ -1,7 +1,5 @@
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE ForeignFunctionInterface #-}
--- Frozen v00.02.02 file migration. Compatibility filenames are retained, but
--- active application-owned values use binary scalar cells, never JSON encoding.
 module V00_02_02Files (readValue,writeValue,atomicBytes,migrateFile,migrateIdentity,migrateConfig) where
 import qualified Append4.Flat as F
 import Control.Exception
@@ -15,15 +13,20 @@ import System.FilePath
 import System.IO
 #ifdef mingw32_HOST_OS
 import Foreign.C
-import Control.Concurrent (threadDelay)
+import qualified Clock
 import System.IO.Error (isPermissionError)
 foreign import ccall unsafe "_wopen" syncOpen :: CWString -> CInt -> CInt -> IO CInt
 foreign import ccall unsafe "_commit" syncCommit :: CInt -> IO CInt
 foreign import ccall unsafe "_close" syncClose :: CInt -> IO CInt
+renameAttempts :: Int
+renameAttempts = 4
 #else
 import qualified System.Posix.IO as P
 import qualified System.Posix.Unistd as P
 #endif
+
+identityFile :: FilePath
+identityFile = "corpora-identity.json"
 
 magic :: B.ByteString
 magic = "SAPIENS-TYPED-CELLS-1\NUL"
@@ -38,7 +41,7 @@ decoded bytes = do
 readValue :: FromJSON a => FilePath -> a -> IO a
 readValue path def = do
  let sidecar=replaceExtension path "typed"
- selected <- if takeFileName path=="corpora-identity.json" then do
+ selected <- if takeFileName path==identityFile then do
    exists <- doesFileExist sidecar
    pure (if exists then sidecar else path)
   else pure path
@@ -63,9 +66,11 @@ atomicBytes path bytes = do
    P.fileSynchronise fd `finally` P.closeFd fd
 #endif
 #ifdef mingw32_HOST_OS
-   let publish attempt = renameFile tmp path `catch` \(e::IOException) ->
-         if isPermissionError e && attempt < (100::Int) then threadDelay 10000 >> publish (attempt+1) else throwIO e
-   publish 0
+   let locked e = isPermissionError e
+       publish clock attempt = renameFile tmp path `catch` \(e::IOException) ->
+         if locked e && attempt < renameAttempts then Clock.nextTick clock >> publish clock (attempt+1) else throwIO e
+   renameFile tmp path `catch` \(e::IOException) ->
+     if locked e then bracket Clock.start Clock.stop (\clock -> publish clock 1) else throwIO e
 #else
    renameFile tmp path
 #endif
@@ -96,10 +101,8 @@ migrateConfig root = do
  when exists $ do
   linked <- pathIsSymbolicLink clients
   when linked (fail "Refusing linked preference migration")
-  listDirectory clients >>= mapM_ (\name -> when (takeExtension name==".json") (migrateFile (clients </> name)))
+  listDirectory clients >>= mapM_ (\name -> when (isExtensionOf "json" name) (migrateFile (clients </> name)))
 
--- Corpora identity is also part of the frozen SQLite source fingerprint. Keep
--- that exact legacy input in place; the typed sidecar becomes authoritative.
 migrateIdentity :: FilePath -> IO ()
 migrateIdentity path = do
  exists <- doesFileExist path

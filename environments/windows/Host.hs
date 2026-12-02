@@ -4,12 +4,14 @@ module Host (Host(..), prepareHost, startHost, closeHost, watchHost, desktopArgs
 
 import DesktopStorage (storageMode, awaitServerAddress, startupTelemetryArguments)
 import Control.Concurrent
+import qualified Clock
 import Control.Concurrent.Async
 import Control.Exception
 import Control.Monad
 import Data.Aeson
 import Data.Char (toUpper)
 import Data.IORef
+import Data.List (stripPrefix)
 import Data.Maybe
 import DataRoot (configDirectory, defaultDataDirectory, externalStoragePath, StorageChoice(..), containedPath)
 import Network.HTTP.Client
@@ -23,7 +25,6 @@ import System.Exit (ExitCode(..))
 import System.FilePath
 import System.IO
 import System.Process
-import System.Timeout
 import qualified Update
 import UpdateNative (ProcessObservation(..), pollProcess)
 import UpdatePlatform (waitForJobExit)
@@ -35,6 +36,7 @@ data Host = Host
   , runtimeDirectory :: FilePath
   , serverProcess :: IORef (Maybe ServerProcess)
   , origin :: IORef (Maybe URI)
+  , hostPulse :: Clock.Clock
   }
 
 data ServerProcess = ServerProcess
@@ -47,9 +49,15 @@ data ServerProcess = ServerProcess
   , updateReply :: Chan String
   , updateGuard :: MVar ()
   , errorReader :: Maybe (Async ())
+  , serverPulse :: Clock.Clock
   }
 
 data HostPaths = HostPaths { dataPath :: FilePath, runtimePath :: FilePath }
+
+errorDrainTimeout, gracefulStopTimeout, forcedStopTimeout :: Clock.Duration
+errorDrainTimeout = Clock.milliseconds 500
+gracefulStopTimeout = Clock.seconds 10
+forcedStopTimeout = Clock.seconds 5
 
 desktopArgs :: [String] -> [String]
 desktopArgs = concatMap split
@@ -81,7 +89,7 @@ prepareHost args = do
   when (null (runtimePath paths)) $ fail "Runtime directory must not be empty"
   directory <- externalStoragePath (dataPath paths)
   runtime <- makeAbsolute (runtimePath paths)
-  Host directory runtime <$> newIORef Nothing <*> newIORef Nothing
+  Host directory runtime <$> newIORef Nothing <*> newIORef Nothing <*> Clock.start
 
 startHost :: StorageChoice -> Host -> IO String
 startHost choice host = do
@@ -93,7 +101,9 @@ startHost choice host = do
   configRoot <- configDirectory
   createDirectoryIfMissing True configRoot
   pid <- processId
-  let overrides = [("SAPIENS_STORAGE_MODE",storageMode choice),("SAPIENS_DESKTOP_PID", show pid),("SAPIENS_REPOSITORY",runtimeDirectory host),("SAPIENS_CONFIG_DIR",configRoot),("SAPIENS_DATA_DIR",dataDirectory host)]
+  let overrides =
+       [ ("SAPIENS_STORAGE_MODE",storageMode choice),("SAPIENS_DESKTOP_PID", show pid),("SAPIENS_REPOSITORY",runtimeDirectory host)
+       , ("SAPIENS_CONFIG_DIR",configRoot),("SAPIENS_DATA_DIR",dataDirectory host) ]
   let command = (proc binary (["--port", "0", "--data-dir", dataDirectory host, "--desktop"] ++ telemetryArguments))
         { cwd = Just (runtimeDirectory host), std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe
         , env = Just (hostEnvironment overrides environment)
@@ -106,7 +116,7 @@ launchHost host command = mask $ \restore -> do
   (Just input, Just output, Just errors, child) <- createProcess command
   reply <- newChan
   guard <- newMVar ()
-  let owned = ServerProcess child input output errors Nothing Nothing reply guard Nothing
+  let owned = ServerProcess child input output errors Nothing Nothing reply guard Nothing (hostPulse host)
   writeIORef (serverProcess host) (Just owned)
   (do
     mapM_ (\stream -> hSetEncoding stream utf8 >> hSetNewlineMode stream universalNewlineMode) [input, output, errors]
@@ -124,10 +134,10 @@ launchHost host command = mask $ \restore -> do
       putMVar readiness result
       case result of
         Left _ -> pure ()
-        Right _ -> (forever (hGetLine output >>= \line -> when (take 8 line == "UPDATE: ") (writeChan reply (drop 8 line)))) `catch` \(_ :: IOException) -> pure ()
+        Right _ -> (forever (hGetLine output >>= \line -> forM_ (stripPrefix "UPDATE: " line) (writeChan reply))) `catch` \(_ :: IOException) -> pure ()
     writeIORef (serverProcess host) (Just owned {outputReader=Just drain,errorReader=Just collect})
     restore (takeMVar readiness >>= either (\e -> do
-      void (timeout 250000 (waitCatch collect))
+      void (Clock.within (hostPulse host) errorDrainTimeout (waitCatch collect))
       bytes <- readIORef recent
       unless (BS.null bytes) $ handle (\(_ :: IOException) -> pure ()) $ do
         folder <- configDirectory
@@ -137,7 +147,7 @@ launchHost host command = mask $ \restore -> do
 
 awaitHost :: Host -> Handle -> IO String
 awaitHost host output = do
-  uri <- awaitServerAddress output
+  uri <- awaitServerAddress (hostPulse host) output
   let base = uri { uriPath = "", uriQuery = "", uriFragment = "" }
   manager <- newManager defaultManagerSettings
   request <- parseRequest (show base ++ "/api/health")
@@ -153,11 +163,10 @@ watchHost host recover = mask_ $ do
         OpenExtHandle root _ -> signaled root
         OpenHandle root -> signaled root
         ClosedHandle _ -> pure True
-      -- Poll the borrowed root handle only while process keeps it open.
       signaled root = (==ProcessExited) <$> pollProcess root
       awaitExit = do
         exited <- poll
-        unless exited (threadDelay 250000 >> awaitExit)
+        unless exited (Clock.nextTick (hostPulse host) >> awaitExit)
   observer <- async $ do
     result <- try awaitExit
     recover $ case result of
@@ -167,11 +176,13 @@ watchHost host recover = mask_ $ do
 
 closeHost :: Host -> IO ()
 closeHost host = mask_ $ do
-  current <- atomicModifyIORef' (serverProcess host) $ \owned ->
-    (fmap (\server -> server {exitWatcher=Nothing}) owned, owned)
+  current <- atomicModifyIORef' (serverProcess host) (\owned -> (Nothing,owned))
   writeIORef (origin host) Nothing
-  mapM_ stopServer current
-  writeIORef (serverProcess host) Nothing
+  mapM_ stopServer current `onException` restoreServer host current
+
+restoreServer :: Host -> Maybe ServerProcess -> IO ()
+restoreServer host server = atomicModifyIORef' (serverProcess host) (\now -> (maybe unwatched Just now,()))
+  where unwatched = fmap (\owned -> owned {exitWatcher=Nothing}) server
 
 stopServer :: ServerProcess -> IO Bool
 stopServer server = mask_ $ do
@@ -183,10 +194,10 @@ stopServer server = mask_ $ do
     stop = do
       let input = processInput server
       (hPutStrLn input hostStopLine >> hFlush input >> hClose input) `catch` \(_ :: IOException) -> pure ()
-      result <- timeout 10000000 (waitForJobExit (processHandle server))
+      result <- Clock.within (serverPulse server) gracefulStopTimeout (waitForJobExit (serverPulse server) (processHandle server))
       when (isNothing result) $ do
         terminateProcess (processHandle server)
-        confirmed <- timeout 5000000 (waitForJobExit (processHandle server))
+        confirmed <- Clock.within (serverPulse server) forcedStopTimeout (waitForJobExit (serverPulse server) (processHandle server))
         when (isNothing confirmed) $ ioError $ userError "The application server could not be stopped"
       pure (result == Just ExitSuccess)
 
@@ -197,18 +208,18 @@ updateCommand :: Host -> HostCommand -> IO (Maybe HostReply)
 updateCommand host command = do
  server <- readIORef (serverProcess host) >>= maybe (fail "Application server unavailable") pure
  reader <- maybe (fail "Application output reader unavailable") pure (outputReader server)
- Update.sendUpdateCommand (updateGuard server) (processInput server) (updateReply server) reader command
+ Update.sendUpdateCommand (hostPulse host) (updateGuard server) (processInput server) (updateReply server) reader command
 
 newtype HostStopUnconfirmed = HostStopUnconfirmed IOException deriving Show
 
 instance Exception HostStopUnconfirmed where
  displayException (HostStopUnconfirmed problem) =
-  "The application server could not be confirmed stopped. Close Sapiens and reopen it from the installed shortcut before using the Workspace. " ++ displayException problem
+  "The application server could not be confirmed stopped. "
+   ++ "Close Sapiens and reopen it from the installed shortcut before using the Workspace. " ++ displayException problem
 
 stopQuietHost :: Host -> IO ()
 stopQuietHost host = mask_ $ do
- server <- readIORef (serverProcess host) >>= maybe (fail "Application server unavailable") pure
+ server <- atomicModifyIORef' (serverProcess host) (\owned -> (Nothing,owned)) >>= maybe (fail "Application server unavailable") pure
  writeIORef (origin host) Nothing
- graceful <- stopServer server `catch` (throwIO . HostStopUnconfirmed)
- writeIORef (serverProcess host) Nothing
+ graceful <- stopServer server `catch` (throwIO . HostStopUnconfirmed) `onException` restoreServer host (Just server)
  unless graceful (fail "The idle backend did not shut down cleanly. The update was cancelled.")

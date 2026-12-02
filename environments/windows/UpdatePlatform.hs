@@ -11,7 +11,7 @@ import Data.Maybe (catMaybes)
 import Data.Word
 import Foreign hiding (void)
 import Foreign.C
-import Control.Concurrent (threadDelay)
+import qualified Clock
 import Control.Concurrent.Async
 import System.Directory hiding (executable)
 import System.Environment
@@ -25,6 +25,9 @@ import UpdateState
 
 foreign import ccall safe "MessageBoxW" cMessageBox :: Ptr () -> CWString -> CWString -> Word32 -> IO CInt
 foreign import ccall unsafe "GetSystemDirectoryW" cSystemDirectory :: CWString -> Word32 -> IO Word32
+updateAttemptVariable :: String
+updateAttemptVariable = "SAPIENS_UPDATE_ATTEMPT"
+
 showUpdateError :: String -> IO ()
 showUpdateError message = withCWString message $ \body -> withCWString "Sapiens update" $ \title -> void (cMessageBox nullPtr body title 0x10)
 
@@ -32,7 +35,14 @@ profileExclusions :: [FilePath]
 profileExclusions = ["WebView2/Shell","WebView2/Guests"]
 
 payloadName :: String
-payloadName = "Sapiens-Payload-" ++ (if arch=="aarch64" then "win-arm64" else "win-x64") ++ ".exe"
+payloadName = "Sapiens-Payload-" ++ platform ++ ".exe"
+ where
+ platform = case arch of
+  "aarch64" -> "win-arm64"
+  _ -> "win-x64"
+versionRuntime :: FilePath -> Version -> FilePath
+versionRuntime root version = versionPath root version </> "runtime"
+
 versionExecutable :: FilePath -> Version -> FilePath
 versionExecutable root version = versionPath root version </> "Sapiens4.exe"
 starterDirectory :: IO FilePath
@@ -63,29 +73,33 @@ verifyPublisher installed payload = do
  unless (code == ExitSuccess && words output == ["verified"]) $
   fail "Update installer Authenticode signature or Sapiens publisher verification failed"
 
-stagePayload :: FilePath -> FilePath -> FilePath -> IO ()
-stagePayload installed payload destination = do
+stagePayload :: Clock.Clock -> FilePath -> FilePath -> FilePath -> IO ()
+stagePayload clock installed payload destination = do
  verifyPublisher installed payload
  createDirectory destination
- code <- runStagingInstaller (proc payload ["/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR="++destination])
+ code <- runStagingInstaller clock (proc payload ["/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR="++destination])
  unless (code == ExitSuccess) (fail "Update payload could not be staged")
  exists <- doesFileExist (destination </> "Sapiens4.exe")
  unless exists (fail "Update payload is incomplete")
 
-runStagingInstaller :: CreateProcess -> IO ExitCode
-runStagingInstaller installer =
+runStagingInstaller :: Clock.Clock -> CreateProcess -> IO ExitCode
+runStagingInstaller clock installer =
  bracketOnError (createProcess installer {close_fds=True,use_process_jobs=True}) (\(_,_,_,child) ->
-  abortJob child `catch` (throwIO . StagingNotJoined)) (\(_,_,_,child) -> waitForJobExit child)
+  abortJob child `catch` (throwIO . StagingNotJoined)) (\(_,_,_,child) -> waitForJobExit clock child)
 
 launchVersion :: FilePath -> Version -> [String] -> IO ()
 launchVersion root version args = do
  inherited <- getEnvironment
  void $ createProcess (proc (versionExecutable root version) args)
-  {env=Just (filter (\(key,_) -> key /= "SAPIENS_UPDATE_ATTEMPT") inherited),close_fds=True}
+  {env=Just (filter (\(key,_) -> key /= updateAttemptVariable) inherited),close_fds=True}
 
-data Candidate = Candidate ProcessHandle Handle Handle
-withCandidate :: FilePath -> [String] -> [(String,String)] -> (Candidate -> IO a) -> IO a
-withCandidate executable args overrides = bracket acquire close
+data Candidate = Candidate Clock.Clock ProcessHandle Handle Handle
+
+candidateClock :: Candidate -> Clock.Clock
+candidateClock (Candidate clock _ _ _) = clock
+
+withCandidate :: Clock.Clock -> FilePath -> [String] -> [(String,String)] -> (Candidate -> IO a) -> IO a
+withCandidate clock executable args overrides = bracket acquire close
  where
  acquire = do
   inherited <- getEnvironment
@@ -95,30 +109,30 @@ withCandidate executable args overrides = bracket acquire close
     case pipes of
      (Just input,Just output,Nothing,child) -> do
       mapM_ (\stream -> hSetEncoding stream utf8 >> hSetNewlineMode stream universalNewlineMode) [input,output]
-      pure (Candidate child input output)
+      pure (Candidate clock child input output)
      _ -> fail "Candidate process pipes are unavailable"
  abort (input,output,errors,child) =
   (abortJob child `catch` (throwIO . CandidateNotJoined))
    `finally` closeStreams (catMaybes [input,output,errors])
- close (Candidate _ input output) = closeStreams [input,output]
+ close (Candidate _ _ input output) = closeStreams [input,output]
  closeStreams = mapM_ (\h -> hClose h `catch` \(_::IOException) -> pure ())
 candidateMessage :: Candidate -> IO String
-candidateMessage candidate@(Candidate _ _ output) = race exited (hGetLine output) >>= either (const (fail "Candidate exited")) pure
+candidateMessage candidate@(Candidate clock _ _ output) = race exited (hGetLine output) >>= either (const (fail "Candidate exited")) pure
  where
  exited = do
   alive <- candidateAlive candidate
-  when alive (threadDelay 100000 >> exited)
+  when alive (Clock.nextTick clock >> exited)
 
 candidateAlive :: Candidate -> IO Bool
-candidateAlive (Candidate child _ _) = withProcessHandle child $ \state -> case state of
+candidateAlive (Candidate _ child _ _) = withProcessHandle child $ \state -> case state of
  OpenExtHandle handle _ -> (==ProcessRunning) <$> pollProcess handle
  _ -> pure False
 
 sendCandidate :: Candidate -> String -> IO ()
-sendCandidate (Candidate _ input _) message = hPutStrLn input message >> hFlush input
+sendCandidate (Candidate _ _ input _) message = hPutStrLn input message >> hFlush input
 
 candidateOwnership :: Candidate -> Bool -> IO ()
-candidateOwnership (Candidate child _ _) commit =
+candidateOwnership (Candidate clock child _ _) commit =
  if commit then withJob child (\job -> candidateJob job True) else abortJob child
 
 abortJob :: ProcessHandle -> IO ()
@@ -130,13 +144,13 @@ withJob child action = withProcessHandle child $ \state -> case state of
  ClosedHandle _ -> fail "Windows process job is already closed"
  OpenHandle _ -> fail "Windows process has no owned job"
 
-waitForJobExit :: ProcessHandle -> IO ExitCode
-waitForJobExit child = do
+waitForJobExit :: Clock.Clock -> ProcessHandle -> IO ExitCode
+waitForJobExit clock child = do
  let awaitEmpty = do
       empty <- withProcessHandle child $ \state -> case state of
        OpenExtHandle _ job -> jobEmpty job
        ClosedHandle _ -> pure True
        OpenHandle _ -> fail "Windows process has no owned job"
-      unless empty (threadDelay 10000 >> awaitEmpty)
+      unless empty (Clock.nextTick clock >> awaitEmpty)
  awaitEmpty
  waitForProcess child

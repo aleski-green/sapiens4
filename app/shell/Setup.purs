@@ -1,30 +1,52 @@
 module Sapiens.Setup where
 
 import Prelude
-import Data.Argonaut.Core (Json)
 import Data.Array as A
 import Data.Traversable (traverse)
 import Data.Foldable (traverse_)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.String as S
 import Effect (Effect)
 import Effect.Ref as Ref
 import Sapiens.BrowserNative as N
 import Sapiens.Data as D
+import Web.DOM.Element (Element)
+import Web.DOM.Element as Element
+import Web.DOM.Node as Node
 import Web.Event.Event as Event
+import Web.HTML.HTMLButtonElement as HTMLButtonElement
+import Web.HTML.HTMLElement as HTMLElement
+import Web.HTML.HTMLInputElement (HTMLInputElement)
+import Web.HTML.HTMLInputElement as HTMLInputElement
 
 data Choice = Fresh | Existing
 derive instance eqChoice :: Eq Choice
 
 type Setup = {choice :: Choice, directory :: String, busy :: Boolean, termsVersion :: String}
 
-set :: String -> String -> Json -> Effect Unit
-set selector key value = N.queryAll selector >>= traverse_ (\node -> N.setProperty node key value)
+elements :: forall a. (Element -> Maybe a) -> N.Selector -> Effect (Array a)
+elements cast (N.Selector selector) = A.mapMaybe cast <$> N.queryAll selector
+
+disable :: N.Selector -> Boolean -> Effect Unit
+disable selector flag = elements Just selector >>= traverse_ \node -> do
+  traverse_ (HTMLButtonElement.setDisabled flag) $ HTMLButtonElement.fromElement node
+  traverse_ (HTMLInputElement.setDisabled flag) $ HTMLInputElement.fromElement node
+
+hide :: N.Selector -> Boolean -> Effect Unit
+hide selector flag = elements HTMLElement.fromElement selector >>= traverse_ (HTMLElement.setHidden flag)
+
+caption :: N.Selector -> String -> Effect Unit
+caption selector text = elements Just selector >>= traverse_ (Node.setTextContent text <<< Element.toNode)
+
+hint :: N.Selector -> String -> Effect Unit
+hint selector text = elements HTMLElement.fromElement selector >>= traverse_ (HTMLElement.setTitle text)
+
+consentBoxes :: Effect (Array HTMLInputElement)
+consentBoxes = elements HTMLInputElement.fromElement $ N.Selector "#terms-consent"
 
 accepted :: Effect Boolean
 accepted = do
-  nodes <- N.queryAll "#terms-consent"
-  flags <- traverse (\node -> D.flag <$> N.property node "checked") nodes
+  flags <- consentBoxes >>= traverse HTMLInputElement.checked
   pure $ fromMaybe false $ A.head flags
 
 blocked :: Setup -> Effect Boolean
@@ -35,25 +57,27 @@ blocked state = do
 render :: Setup -> Effect Unit
 render state = do
   choices <- N.queryAll ".setup-choice"
-  traverse_ (\{index, value} -> N.nodeAttribute value "aria-pressed" $ if (index == 0) == (state.choice == Fresh) then "true" else "false") $ A.mapWithIndex (\index value -> {index, value}) choices
+  let pressed index = if (index == 0) == (state.choice == Fresh) then "true" else "false"
+  traverse_ (\{index, value} -> Element.setAttribute "aria-pressed" (pressed index) value) $
+    A.mapWithIndex (\index value -> {index, value}) choices
   disabled <- blocked state
-  set "button" "disabled" $ D.bool disabled
-  set "#terms-consent" "disabled" $ D.bool state.busy
-  set "#get-started" "disabled" $ D.bool $ disabled || (state.choice == Existing && state.directory == "")
+  disable (N.Selector "button") disabled
+  disable (N.Selector "#terms-consent") state.busy
+  disable (N.Selector "#get-started") $ disabled || (state.choice == Existing && state.directory == "")
   let selected = state.choice == Existing && state.directory /= ""
-  N.setAttribute "#storage-existing" "data-change" $ if selected then "true" else "false"
-  set "#storage-change" "hidden" $ D.bool $ not selected
+  N.setAttribute (N.Selector "#storage-existing") (N.Attribute "data-change") $ if selected then "true" else "false"
+  hide (N.Selector "#storage-change") $ not selected
   let parts = A.filter (_ /= "") $ S.split (S.Pattern "/") $ S.replaceAll (S.Pattern "\\") (S.Replacement "/") state.directory
       path = (if A.length parts > 2 then "…/" else "") <> S.joinWith "/" (A.takeEnd 2 parts)
-  set "#storage-directory" "textContent" $ D.text $ if state.directory == "" then "Open existing data or start in an empty folder." else path
-  set "#storage-directory" "title" $ D.text state.directory
+  caption (N.Selector "#storage-directory") $ if state.directory == "" then "Open existing data or start in an empty folder." else path
+  hint (N.Selector "#storage-directory") state.directory
 
 main :: Effect Unit
 main = do
   state <- Ref.new {choice: Fresh, directory: "", busy: false, termsVersion: ""}
   let
     update = Ref.read state >>= render
-    showSetup = update *> set "main" "hidden" (D.bool false)
+    showSetup = update *> hide (N.Selector "main") false
     post message = do
       current <- Ref.read state
       consent <- accepted
@@ -76,7 +100,7 @@ main = do
         Event.preventDefault event
         post $ D.json {storage: "document", document}
   N.callback2 "setTermsState" \consent version -> do
-    set "#terms-consent" "checked" consent
+    consentBoxes >>= traverse_ (HTMLInputElement.setChecked $ D.flag consent)
     Ref.modify_ (_ {termsVersion = D.str version}) state
     update
   void $ N.callback "storagePicked" \directory -> do
@@ -84,17 +108,17 @@ main = do
     update
   void $ N.callback "showStorageSetup" $ const showSetup
   void $ N.callback "storageError" \message -> do
-    set "#error" "textContent" message
+    caption (N.Selector "#error") $ D.str message
     Ref.modify_ (_ {busy = false}) state
     showSetup
   void $ N.callback "storageLoading" $ const loading
-  N.listen "#storage-new" "click" $ const $ select Fresh
-  N.listen "#storage-pick" "click" $ const $ select Existing
-  N.listen "#storage-change" "click" $ const pick
-  N.listen "#terms-consent" "change" $ const update
-  N.listen "#terms-link" "click" $ legal "terms-of-service"
-  N.listen "#privacy-link" "click" $ legal "privacy-policy"
-  N.listen "#get-started" "click" \event -> when (N.detail event <= 1) do
+  N.listen (N.Selector "#storage-new") "click" $ const $ select Fresh
+  N.listen (N.Selector "#storage-pick") "click" $ const $ select Existing
+  N.listen (N.Selector "#storage-change") "click" $ const pick
+  N.listen (N.Selector "#terms-consent") "change" $ const update
+  N.listen (N.Selector "#terms-link") "click" $ legal "terms-of-service"
+  N.listen (N.Selector "#privacy-link") "click" $ legal "privacy-policy"
+  N.listen (N.Selector "#get-started") "click" \event -> when (N.detail event <= 1) do
     current <- Ref.read state
     disabled <- blocked current
     unless (disabled || (current.choice == Existing && current.directory == "")) do

@@ -3,7 +3,6 @@
 {-# OPTIONS_GHC -Werror=incomplete-patterns #-}
 module Delegation where
 
-import Control.Concurrent
 import qualified Data.Map.Strict as M
 import Control.Exception
 import Control.Monad
@@ -17,6 +16,8 @@ import Data.List.NonEmpty (NonEmpty(..))
 import qualified Data.List.NonEmpty as NE
 import qualified Data.ByteString as BS
 import Data.IORef
+import Control.Concurrent.STM (atomically, readTVarIO)
+import Cancellation (isCancelled)
 import Data.List (find,nub,sort)
 import Data.Maybe
 import Data.Text (Text)
@@ -43,8 +44,6 @@ instance Wire CallState where
 instance FromJSON CallState where parseJSON = parseWire
 instance ToJSON CallState where toJSON = str . wireName
 
--- A finished call owns its required reply and determines its terminal node.
--- Active/stopped calls retain the node needed for retry and have no output.
 data CallResult = Answered Text | UnresolvedResult Text | HandedOff Text | NeedsClarification Text deriving (Eq, Show)
 data CallProgress = QueuedAt Node | RunningAt Node | FailedAt Node | InterruptedAt Node | CancelledAt Node | FinishedCall CallResult deriving (Eq, Show)
 data WorkCall = WorkCall
@@ -110,7 +109,7 @@ data TaskSpec = TaskSpec { specObjective :: Text, specInputs :: [Text], specOutp
 instance FromJSON TaskSpec where
  parseJSON value = do
   onlyFields ["objective","inputs","expectedOutputs","completionCriteria"] value
-  void (textFieldP "objective" 16000 value)
+  void (textFieldP "objective" maxTextLength value)
   let nonempty key = stringsP key True (get value key) >>= maybe (fail "Expected at least one item") pure . NE.nonEmpty
   TaskSpec <$> parseJSON (get value "objective") <*> stringsP "inputs" False (get value "inputs") <*> nonempty "expectedOutputs" <*> nonempty "completionCriteria"
 instance ToJSON TaskSpec where
@@ -152,7 +151,7 @@ parseDecision node value = do
   "RequestUnclear" -> variant ["question"] (AskAdmin <$> textAt "question" 4000)
   "SapiSpecified" -> variant ["name","role"] (SpecifySapi <$> nameP value <*> textAt "role" 60)
   "TaskPrepared" -> variant ["taskType","specification"] (PrepareTask <$> textAt "taskType" 60 <*> parseJSON (get value "specification"))
-  "HandoffPrepared" -> variant ["request"] (Handoff <$> textAt "request" 16000)
+  "HandoffPrepared" -> variant ["request"] (Handoff <$> textAt "request" maxTextLength)
   "Outcome" -> variant ["reply","outcome"] (ReportOutcome <$> textAt "reply" 64000 <*> parseJSON (get value "outcome"))
   _ -> fail "Unknown decision event"
  pure (DecisionResponse body reason evidence value)
@@ -243,7 +242,7 @@ conversation s a turn state = do
  where takeLast n xs = drop (length xs-n) xs
 recordDecision :: Service -> Text -> Value -> IO ()
 recordDecision s a record = do
- writeArchive s a ("decisions/"<>at record "decisionId") record
+ writeArchive s (ArchiveKey a ("decisions/"<>at record "decisionId")) record
  (w,_) <- field 500 record "callId" >>= getWork s
  let update d = if get d "decisionId" == get record "decisionId" then merge d (selectPresent ["accepted","response","error","transition"] record) else d
  saveWork s (setWorkField "decisions" (arr (map update (workItems w "decisions"))) w)
@@ -269,10 +268,22 @@ decide s run turn state node logs = do
   i <- newId
   t <- now
   let digest = T.pack (concatMap (\b -> let v=showHex b "" in if length v==1 then '0':v else v) (BS.unpack (hash (TE.encodeUtf8 instruction))))
-      record = obj [("decisionId",str i),("callId",toJSON (turnId turn)),("node",toJSON node),("template",get source "template"),("promptHash",str digest),("templatePath",get source "path"),("renderedPrompt",str rendered),("provider",str (providerName (selectionProvider config))),("model",str (selectionModel config)),("effort",str (selectionEffort config)),("created",str t),("accepted",Bool False)]
+      record = obj
+        [ ("decisionId",str i)
+        , ("callId",toJSON (turnId turn))
+        , ("node",toJSON node)
+        , ("template",get source "template")
+        , ("promptHash",str digest)
+        , ("templatePath",get source "path")
+        , ("renderedPrompt",str rendered)
+        , ("provider",str (providerName (selectionProvider config)))
+        , ("model",str (selectionModel config))
+        , ("effort",str (selectionEffort config))
+        , ("created",str t)
+        , ("accepted",Bool False) ]
       summary = merge (select ["decisionId","callId","node","promptHash","accepted"] record) (obj [("agent",str (agentIdText (runOwner run))),("promptTemplate",get record "template")])
   saveWork s (setWorkField "decisions" (arr (workItems w "decisions"++[summary])) w)
-  writeArchive s (agentIdText (runOwner run)) ("decisions/"<>i) record
+  writeArchive s (ArchiveKey (agentIdText (runOwner run)) ("decisions/"<>i)) record
   pure (rendered,record)
  logIndex <- length <$> readIORef logs
  modifyIORef' logs (++[obj [("role",toJSON node),("prompt",str rendered),("session",Null)]])
@@ -311,7 +322,7 @@ validateTarget s w source target = do
 transfer :: Service -> Run -> Text -> Text -> Value -> IO Text
 transfer s run request reason record = do
  (w,c) <- getWork s (runId run)
- stopped <- readIORef (runCancel run)
+ stopped <- atomically (isCancelled (runCancel run))
  require (not stopped) 409 "Stopped before handoff acceptance"
  let target=text (callField c "target")
  validateTarget s w (agentIdText (runOwner run)) target
@@ -329,12 +340,12 @@ applyDecision s owner current decision = do
  identity <- maybe (failure 409 "Delegation requires this call's recorded Delegation decision") pure current
  (w,c) <- getWork s (RunId identity)
  require (callNode c==Delegation && any (\d -> at d "decisionId"==decision && at d "callId"==identity && at d "node"=="Delegation") (workItems w "decisions")) 409 "Delegation requires this call's recorded Delegation decision"
- record <- readArchive s owner ("decisions/"<>decision)
+ record <- readArchive s (ArchiveKey owner ("decisions/"<>decision))
  require (get record "error"==Null && at (get record "response") "event"=="HandoffPrepared") 409 "Delegation decision has not produced a valid response"
  existing <- case find ((==Just (RunId identity)) . callParent) (workCalls w) of
   Just child -> pure child
   Nothing -> do
-   runs <- readMVar (serviceRuns s)
+   runs <- readTVarIO (serviceRuns s)
    run <- maybe (failure 409 "AgencyRun is no longer active") pure (M.lookup (RunId identity) runs)
    response <- parseValue 409 (parseDecision Delegation) (get record "response")
    case decisionBody response of
@@ -354,7 +365,6 @@ data DecisionStep
  | DelegateRequest Text
  deriving (Eq, Show)
 
--- Decide from an immutable snapshot. The runtime interprets only the resulting work.
 advanceDecision :: AgentId -> DecisionResponse -> Workload -> WorkCall -> Either DecisionError DecisionStep
 advanceDecision chief response work call = case decisionBody response of
  ReplyNow reply
@@ -408,7 +418,7 @@ runDecision s run turn state = do
         (response,record) <- decide s run turn state node logs
         result <- locked s $ do
          (current,call) <- getWork s (turnId turn)
-         stopped <- readIORef (runCancel run)
+         stopped <- atomically (isCancelled (runCancel run))
          require (not stopped) 409 "Stopped by Admin"
          chief <- DB.mainAgent s
          let owner=agentIdText (runOwner run)
@@ -438,7 +448,7 @@ runDecision s run turn state = do
    (work,_) <- getWork s (turnId turn)
    case listToMaybe (reverse [d | d<-workItems work "decisions",get d "callId"==toJSON (turnId turn)]) of
     Just summary | not (boolean (get summary "accepted")) -> do
-     record <- readArchive s (agentIdText (runOwner run)) ("decisions/"<>at summary "decisionId")
+     record <- readArchive s (ArchiveKey (agentIdText (runOwner run)) ("decisions/"<>at summary "decisionId"))
      recordDecision s (agentIdText (runOwner run)) (put "error" (str (exceptionText e)) record)
     _ -> pure ()
   readIORef logs >>= throwIO . RunFailure (exceptionText e))
@@ -478,8 +488,6 @@ pendingWorks s = do
       message=obj [("role",str "user"),("content",str (callRequest c)),("turn",toJSON (callIdentity c)),("time",str time),("origin",origin)]
   modifyState s a $ \state -> if isJust (findId (runIdText (callIdentity c)) (items state "turns")) then state else appendItems "chat" [message] (appendItems "turns" [turn] state)
   DB.project s a
--- Called under the service lock, so matching and resuming are one operation.
--- An ordinary Chief reply is unambiguous only when one of its tasks is waiting.
 waitingClarification :: Service -> Text -> IO (Maybe Text)
 waitingClarification s a = do
  chief <- DB.mainAgent s
@@ -507,7 +515,8 @@ workTasks s a full = do
  works <- readWorks s
  rows <- forM [w | w <- works,workTracked w,any ((==AgentId a) . callOwner) (workCalls w)] $ \w -> do
   let lastCall=NE.last (workCalls w)
-  decisions <- forM (workItems w "decisions") $ \d -> if full then merge d <$> readArchive s (at d "agent") ("decisions/"<>at d "decisionId") else pure d
+  let archived d = merge d <$> readArchive s (ArchiveKey (at d "agent") ("decisions/"<>at d "decisionId"))
+  decisions <- forM (workItems w "decisions") $ \d -> if full then archived d else pure d
   pure $ mergeFields [("execution",obj [("state",toJSON (callState lastCall)),("owner",toJSON (callOwner lastCall)),("currentCall",toJSON (callIdentity lastCall)),("attempt",callField lastCall "attempt")]),("decisions",arr decisions)] (select ["task","workloadId","originalIntent","calls","outcome"] (toJSON w))
  pure (obj [("tasks",arr rows)])
 taskList :: Service -> Text -> IO Value

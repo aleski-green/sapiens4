@@ -25,10 +25,13 @@ uuidText ident = maybe (fail "Expected a UUID") (pure . UUID.toText) (UUID.fromT
 
 boundedObject :: Value -> Parser Object
 boundedObject = withObject "bounded object" $ \o -> do
- unless (KM.size o <= objectFieldLimit && all (\k -> let t=K.toText k in not (T.null t) && T.length t<=fieldNameLimit) (KM.keys o)) (fail "Too many fields or invalid field name")
+ let validName k = let t=K.toText k in not (T.null t) && T.length t<=fieldNameLimit
+ unless (KM.size o <= objectFieldLimit && all validName (KM.keys o)) (fail "Too many fields or invalid field name")
  pure o
 
-envelope :: Value -> Parser (Text, Object, [Object])
+data Envelope = Envelope Text Text Object [Object]
+
+envelope :: Value -> Parser Envelope
 envelope = withObject "telemetry envelope" $ \o -> do
  context <- o .: "context" >>= boundedObject
  version <- context .: "app_version"
@@ -37,7 +40,7 @@ envelope = withObject "telemetry envelope" $ \o -> do
  events <- o .: "events"
  unless (not (V.null events) && V.length events<=batchLimit) (fail "Expected 1..10 events")
  rows <- mapM event (V.toList events)
- pure (installation,KM.insert "installation_id" (String installation) context,rows)
+ pure (Envelope installation version (KM.insert "installation_id" (String installation) context) rows)
  where
  event value = do
   row <- boundedObject value

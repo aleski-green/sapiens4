@@ -4,6 +4,8 @@
 module Application where
 
 import Control.Concurrent
+import qualified Clock
+import Synchronous (trySynchronous)
 import Control.Concurrent.Async
 import Control.Exception
 import Control.Monad
@@ -40,20 +42,52 @@ import System.FilePath
 import System.IO
 import System.Process hiding (shell)
 import System.Process.Internals (withProcessHandle, ProcessHandle(waitpidLock), ProcessHandle__(..))
-import System.Timeout
 import System.Exit (ExitCode(..))
 import System.Posix.Process (getProcessID, getProcessGroupIDOf)
 import System.Posix.Signals (signalProcess, signalProcessGroup, sigKILL)
 import System.Posix.Types (ProcessID, CPid(..))
 import System.IO.Error (isDoesNotExistError)
-import Data.List (nub, intercalate)
+import Data.List (nub, intercalate, stripPrefix)
 import Numeric (showHex)
 import Text.Read (readMaybe)
 
 
-data Application = Application { native :: Obj, browser :: IORef Browser, windowRef :: IORef Obj, pending :: IORef [IO ()], fixture :: Bool, child :: IORef (Maybe ServerProcess), address :: IORef Text, startup :: IORef (Maybe (Async ())), starting :: IORef Bool, localLoaded :: IORef Bool, runtime :: FilePath, selectedRoot :: IORef (Maybe FilePath), recoveryError :: IORef (Maybe Text), firstSignal :: IORef (Maybe WorkspaceSignal), attemptNumber :: IORef Integer, recovering :: IORef Bool, clientPreferences :: Obj, preferencesFile :: FilePath, preferencesDirty :: MVar Bool, quitting :: IORef Bool }
+data Application = Application
+    { native :: Obj
+    , browser :: IORef Browser
+    , windowRef :: IORef Obj
+    , pending :: IORef [IO ()]
+    , fixture :: Bool
+    , child :: IORef (Maybe ServerProcess)
+    , address :: IORef Text
+    , startup :: IORef (Maybe (Async ()))
+    , starting :: IORef Bool
+    , localLoaded :: IORef Bool
+    , runtime :: FilePath
+    , selectedRoot :: IORef (Maybe FilePath)
+    , recoveryError :: IORef (Maybe Text)
+    , firstSignal :: IORef (Maybe WorkspaceSignal)
+    , attemptNumber :: IORef Integer
+    , recovering :: IORef Bool
+    , clientPreferences :: Obj
+    , preferencesFile :: FilePath
+    , preferencesDirty :: MVar Bool
+    , quitting :: IORef Bool
+    , pulse :: Clock.Clock
+    }
 
-data ServerProcess = ServerProcess { serverHandle :: ProcessHandle, serverSession :: ProcessID, serverInput :: Handle, serverOutput :: Handle, serverErrors :: Async (), serverDrain :: Maybe (Async ()), serverDirectory :: FilePath, updateReplies :: Chan String, updateGuard :: MVar () }
+data ServerProcess = ServerProcess
+    { serverHandle :: ProcessHandle
+    , serverSession :: ProcessID
+    , serverInput :: Handle
+    , serverOutput :: Handle
+    , serverErrors :: Async ()
+    , serverDrain :: Maybe (Async ())
+    , serverDirectory :: FilePath
+    , updateReplies :: Chan String
+    , updateGuard :: MVar ()
+    , serverPulse :: Clock.Clock
+    }
 
 post :: Application -> IO () -> IO ()
 post application action = atomicModifyIORef' (pending application) (\actions -> (actions ++ [action],()))
@@ -84,15 +118,18 @@ startServer application choice runtime destination = do
     pid <- getProcessID
     let toolPath = intercalate [searchPathSeparator] $ nub $
             ["/usr/bin","/bin","/usr/sbin","/sbin","/opt/homebrew/bin","/usr/local/bin"] ++
-            filter isAbsolute (maybe [] splitSearchPath $ lookup "PATH" environment)
-        overrides = [("PATH",toolPath),("SAPIENS_REPOSITORY",runtime),("SAPIENS_CONFIG_DIR",configRoot),("SAPIENS_DATA_DIR",destination),("SAPIENS_DESKTOP_PID",show pid),("SAPIENS_STORAGE_MODE",storageMode choice)]
+            filter isAbsolute (foldMap splitSearchPath $ lookup "PATH" environment)
+        overrides =
+            [ ("PATH",toolPath),("SAPIENS_REPOSITORY",runtime),("SAPIENS_CONFIG_DIR",configRoot),("SAPIENS_DATA_DIR",destination)
+            , ("SAPIENS_DESKTOP_PID",show pid),("SAPIENS_STORAGE_MODE",storageMode choice) ]
     let command = (proc binary (["--port","0","--data-dir",destination,"--desktop"] ++ telemetryArguments))
             { cwd = Just runtime, env = Just (overrides ++ filter ((`notElem` map fst overrides) . fst) environment) }
     launchServer application destination command
 
 launchServer :: Application -> FilePath -> CreateProcess -> IO (ServerProcess, Text)
 launchServer application destination command = mask $ \restore -> do
-    (Just input, Just output, Just errors, process) <- createProcess command {std_in=CreatePipe, std_out=CreatePipe, std_err=CreatePipe, new_session=True, create_group=False}
+    (Just input, Just output, Just errors, process) <-
+        createProcess command {std_in=CreatePipe, std_out=CreatePipe, std_err=CreatePipe, new_session=True, create_group=False}
     let close h = hClose h `catch` (\(_ :: IOException) -> pure ())
     let cleanup = do
             killServerGroup process
@@ -110,14 +147,14 @@ launchServer application destination command = mask $ \restore -> do
                 hFlush logFile) `catch` (\(_ :: IOException) -> pure ())) `finally` close errors) `onException` cleanup
     replies <- newChan
     guard <- newMVar ()
-    let server = ServerProcess process group input output reader Nothing destination replies guard
+    let server = ServerProcess process group input output reader Nothing destination replies guard (pulse application)
     writeIORef (child application) (Just server)
     mapM_ (\h -> hSetEncoding h utf8 >> hSetNewlineMode h universalNewlineMode) [input,output] `onException` stopOwnedServer application
-    ready <- restore (T.pack . show <$> awaitServerAddress output)
+    ready <- restore (T.pack . show <$> awaitServerAddress (pulse application) output)
         `onException` stopOwnedServer application
     drain <- async $ (forever (do
         line <- hGetLine output
-        when (take 7 line == "UPDATE:") (writeChan replies (drop 8 line)))) `catch` (\(_ :: IOException) -> close output)
+        forM_ (stripPrefix "UPDATE:" line) (writeChan replies . drop 1))) `catch` (\(_ :: IOException) -> close output)
     let running=server {serverDrain=Just drain}
     writeIORef (child application) (Just running)
     pure (running, ready)
@@ -131,6 +168,16 @@ withServerHandle process action = withMVar (waitpidLock process) $ \_ -> withPro
 
 exited :: ProcessID -> IO Bool
 exited pid = (/=0) <$> throwErrnoIfMinus1Retry "waitid" (processExited pid)
+
+processListTimeout :: Clock.Duration
+processListTimeout = Clock.seconds 2
+
+data PageLocation = PageLocation Text Text
+
+bootstrapPage :: Application -> PageLocation -> Bool
+bootstrapPage application (PageLocation scheme path) = case scheme of
+    "file" -> path == T.pack (bootstrapPath application)
+    _ -> False
 
 serverExited :: ProcessHandle -> IO Bool
 serverExited process = withServerHandle process $ \state -> case state of
@@ -147,7 +194,7 @@ serverProcesses server = withServerHandle (serverHandle server) $ \state -> case
                 racedExit <- exited pid
                 unless racedExit (ioError (userError "The application server no longer owns its session."))
         let session=serverSession server
-        result <- timeout 2000000 (readProcessWithExitCode "/bin/ps" ["-axo","pid=,stat="] "")
+        result <- Clock.within (serverPulse server) processListTimeout (readProcessWithExitCode "/bin/ps" ["-axo","pid=,stat="] "")
         pids <- case result of
             Just (ExitSuccess,output,_) -> pure [p | line <- lines output, [raw,status] <- [words line], 'Z' `notElem` status, Just p <- [readMaybe raw]]
             _ -> ioError (userError "Could not enumerate the application server session.")
@@ -164,15 +211,20 @@ killServerGroup process = withServerHandle process $ \state -> case state of
             when (group==pid) (signalProcessGroup sigKILL group)
     _ -> pure ()
 
+gracefulStopTimeout, forcedStopTimeout, workspaceLoadDelay :: Clock.Duration
+gracefulStopTimeout = Clock.seconds 10
+forcedStopTimeout = Clock.seconds 5
+workspaceLoadDelay = Clock.seconds 35
+
 stopServer :: ServerProcess -> IO Bool
 stopServer server = mask_ $ do
-    graceful <- timeout 10000000 $ do
+    graceful <- Clock.within (serverPulse server) gracefulStopTimeout $ do
         sent <- (hPutStrLn input hostStopLine >> hFlush input >> pure True) `catch` (\(_ :: IOException) -> pure False)
         close input
-        let await = serverExited process >>= \ended -> unless ended (threadDelay 50000 >> await)
+        let await = serverExited process >>= \ended -> unless ended (Clock.nextTick (serverPulse server) >> await)
         await
         pure sent
-    confirmed <- timeout 5000000 $ do
+    confirmed <- Clock.within (serverPulse server) forcedStopTimeout $ do
         signal (killServerGroup process)
         let sweep clean = do
                 owned <- serverProcesses server
@@ -182,7 +234,7 @@ stopServer server = mask_ $ do
                             session <- processSession pid
                             when (session==root) (signal (signalProcess sigKILL pid))
                         _ -> pure ()
-                    threadDelay 50000
+                    Clock.nextTick (serverPulse server)
                     sweep False
         cleanSession <- sweep True
         code <- waitForProcess process
@@ -224,7 +276,11 @@ reload application = do
             if T.null destination then loadBootstrap application else check application
 
 showWindow :: Application -> IO ()
-showWindow application = do win <- readIORef (windowRef application); void (obj1 win "deminiaturize:" nullPtr); void (obj1 win "makeKeyAndOrderFront:" nullPtr); void (obj1 (native application) "activateIgnoringOtherApps:" (int 1))
+showWindow application = do
+    win <- readIORef (windowRef application)
+    void (obj1 win "deminiaturize:" nullPtr)
+    void (obj1 win "makeKeyAndOrderFront:" nullPtr)
+    void (obj1 (native application) "activateIgnoringOtherApps:" (int 1))
 
 installMethods :: Application -> IO Obj
 installMethods application = do
@@ -274,7 +330,8 @@ installMethods application = do
     wrapBool1 (\_ _ _ -> do
         busy <- readIORef (starting application)
         connected <- not . T.null <$> readIORef (address application)
-        pure (if not (fixture application) && (busy || not connected) then 1 else 0)) >>= method c "applicationShouldTerminateAfterLastWindowClosed:" "B@:@"
+        let unfinished = busy || not connected
+        pure (if not (fixture application) && unfinished then 1 else 0)) >>= method c "applicationShouldTerminateAfterLastWindowClosed:" "B@:@"
     on2 "userContentController:didReceiveScriptMessage:" (\_ message -> receiveMessage application message)
     on3 "webView:decidePolicyForNavigationAction:decisionHandler:" (\view action completion -> withBrowser $ \b -> do
         connected <- not . T.null <$> readIORef (address application)
@@ -282,7 +339,7 @@ installMethods application = do
             u <- obj0 action "request" >>= (`obj0` "URL")
             path <- textProp u "path"
             scheme <- textProp u "scheme"
-            invokeLong completion (if scheme=="file" && path==T.pack (bootstrapPath application) then 1 else 0))
+            invokeLong completion (if bootstrapPage application (PageLocation scheme path) then 1 else 0))
     on2 "webView:didCommitNavigation:" (\view _ -> withBrowser $ \b -> finished b view)
     on2 "webView:didFinishNavigation:" $ \view _ -> do
         withBrowser $ \b -> finished b view
@@ -310,7 +367,9 @@ installMethods application = do
             sh <- withBrowser (readIORef . shell)
             readyAddress <- readIORef (address application)
             trusted <- obj0 view "URL" >>= (\u -> withBrowser (sameOrigin u . origin))
-            when (view==sh && trusted && path `elem` ["/workspace","/workspace/","/workspace/index.html"] && not (T.null readyAddress)) $ do
+            let workspacePage = path `elem` ["/workspace","/workspace/","/workspace/index.html"]
+                shellPage = view==sh && trusted
+            when (shellPage && workspacePage && not (T.null readyAddress)) $ do
                 commitWorkspace application Navigated
     let navigationFailed view err = withBrowser $ \b -> do
             sh <- readIORef (shell b)
@@ -318,10 +377,12 @@ installMethods application = do
             connected <- not . T.null <$> readIORef (address application)
             closing <- readIORef (quitting application)
             when (code /= -999 && not closing) $
-                if view==sh && connected then recoverStartup application "We couldn't open your workspace. Your saved storage selection is unchanged. Choose a folder to try again."
+                if view==sh && connected then
+                    recoverStartup application "We couldn't open your workspace. Your saved storage selection is unchanged. Choose a folder to try again."
                 else if view==sh && not connected then do
                     writeIORef (starting application) False
-                    alert "We couldn't open the storage screen. Choose View → Reload App to try again. If the problem continues, reinstall the complete application. Your saved data is unchanged."
+                    alert $ "We couldn't open the storage screen. Choose View → Reload App to try again. "
+                        <> "If the problem continues, reinstall the complete application. Your saved data is unchanged."
                 else failed b view err
     on3 "webView:didFailNavigation:withError:" (\view _ err -> navigationFailed view err)
     on3 "webView:didFailProvisionalNavigation:withError:" (\view _ err -> navigationFailed view err)
@@ -419,18 +480,21 @@ initialize application target address = do
       else do
         loadBootstrap application
 
-runApplication :: Bool -> Text -> IO ()
-runApplication isFixture address = do
+runApplication :: Maybe Text -> IO ()
+runApplication fixtureAddress = do
     loadFrameworks
-    bracket (new "NSAutoreleasePool") (\pool -> void (obj0 pool "drain")) $ \_ -> (runSession isFixture address `catch` (\(e :: SomeException) -> alert (T.pack (storageMessage e))))
+    let report (e :: SomeException) = alert (T.pack (storageMessage e))
+    bracket (new "NSAutoreleasePool") (\pool -> void (obj0 pool "drain")) $ \_ -> runSession fixtureAddress `catch` report
 
-runSession :: Bool -> Text -> IO ()
-runSession isFixture initialAddress = do
+runSession :: Maybe Text -> IO ()
+runSession fixtureAddress = do
+    let isFixture = isJust fixtureAddress
+        initialAddress = fromMaybe "about:blank" fixtureAddress
     executable <- getExecutablePath
     let packaged = takeDirectory executable </> "../Resources/runtime"
     bundled <- doesDirectoryExist packaged
     runtime <- if bundled then canonicalizePath packaged else do
-        when (takeExtension (takeDirectory (takeDirectory (takeDirectory executable))) == ".app") $
+        when (isExtensionOf "app" (takeDirectory (takeDirectory (takeDirectory executable)))) $
             ioError (userError "The installed app is missing its runtime. Reinstall the complete Sapiens4 package.")
         supplied <- lookupEnv "SAPIENS_REPOSITORY"
         directory <- maybe getCurrentDirectory pure supplied >>= canonicalizePath
@@ -445,10 +509,13 @@ runSession isFixture initialAddress = do
             pure (TE.decodeUtf8With (\_ _ -> Just '\xfffd') (L.toStrict (responseBody response))))
           `catch` (\(_ :: HttpException) -> pure "")
       else pure ""
-    b <- newBrowser (if isFixture then initialAddress else "about:blank") guestScript >>= newIORef
+    b <- newBrowser initialAddress guestScript >>= newIORef
     win <- newIORef nullPtr; tasks <- newIORef []
     process <- newIORef Nothing; address <- newIORef (if isFixture then initialAddress else "")
-    worker <- newIORef Nothing; busy <- newIORef False; loaded <- newIORef False; selection <- newIORef Nothing
+    worker <- newIORef Nothing
+    busy <- newIORef False
+    loaded <- newIORef False
+    selection <- newIORef Nothing
     signal <- newIORef Nothing; generation <- newIORef 0; recovery <- newIORef False
     problem <- newIORef Nothing
     closing <- newIORef False
@@ -460,7 +527,9 @@ runSession isFixture initialAddress = do
         (dictionary,legacy) <- loadPreferences config path
         pure (path,dictionary,legacy)
     dirty <- newMVar imported
-    let state = Application application b win tasks isFixture process address worker busy loaded runtime selection problem signal generation recovery preferences preferencesPath dirty closing
+    clock <- Clock.start
+    let state = Application application b win tasks isFixture process address worker busy loaded runtime selection problem signal generation
+            recovery preferences preferencesPath dirty closing clock
     (do
         target <- installMethods state
         initialize state target initialAddress
@@ -524,7 +593,7 @@ receiveMessage application message = do
         source <- obj0 frame "request" >>= (`obj0` "URL")
         path <- textProp source "path"
         scheme <- textProp source "scheme"
-        when (sourceView==sh && mainFrame && scheme=="file" && path==T.pack (bootstrapPath application)) $ do
+        when (sourceView==sh && mainFrame && bootstrapPage application (PageLocation scheme path)) $ do
             raw <- obj0 message "body" >>= jsonObject
             forM_ raw $ \input -> do
               case text (field "storage" input) of
@@ -566,17 +635,21 @@ readPreference application key = withMVar (preferencesDirty application) $ \_ ->
 readClientPreferences :: Application -> FilePath -> IO (Maybe (KeyMap.KeyMap Value))
 readClientPreferences application directory = do
     value <- readPreference application (T.pack directory) >>= string
-    pure (decodeStrict (TE.encodeUtf8 value))
+    if T.null value then pure Nothing else case eitherDecodeStrict (TE.encodeUtf8 value) of
+        Right saved -> pure (Just saved)
+        Left problem -> do
+            hPutStrLn stderr ("Ignoring unreadable client preferences: " ++ problem)
+            pure Nothing
 
 saveClientPreferences :: Application -> Value -> IO ()
 saveClientPreferences application input = unless (fixture application) $ do
     active <- readIORef (child application)
     forM_ active $ \server -> do
         let name=text (field "key" input); value=text (field "value" input)
-        when (validPreference name value) $ do
+        when (validPreference (Preference name value)) $ do
             previous <- fromMaybe KeyMap.empty <$> readClientPreferences application (serverDirectory server)
             let stored=Object (KeyMap.insert (Key.fromText name) (String value) previous)
-            writeClientPreference application (T.pack (serverDirectory server)) (jsonText stored)
+            writeClientPreference application (Preference (T.pack (serverDirectory server)) (jsonText stored))
             flushPreferences application
 
 installClientPreferences :: Application -> Obj -> Text -> FilePath -> IO ()
@@ -591,13 +664,14 @@ installClientPreferences application view readyAddress directory = unless (fixtu
 
 stopOwnedServer :: Application -> IO Bool
 stopOwnedServer application = mask_ $ do
-    current <- readIORef (child application)
-    graceful <- maybe (pure False) stopServer current
-    writeIORef (child application) Nothing
-    pure graceful
+    current <- atomicModifyIORef' (child application) (\server -> (Nothing,server))
+    maybe (pure False) stopServer current
+        `onException` atomicModifyIORef' (child application) (\now -> (maybe current Just now,()))
 
-replaceBrowser :: Application -> Text -> Text -> IO Obj
-replaceBrowser application destination guestScript = do
+newtype GuestScript = GuestScript Text
+
+replaceBrowser :: Application -> Text -> GuestScript -> IO Obj
+replaceBrowser application destination (GuestScript guestScript) = do
     previous <- readIORef (browser application)
     view <- readIORef (shell previous)
     sync previous (object [])
@@ -608,7 +682,7 @@ replaceBrowser application destination guestScript = do
     void (obj0 (origin previous) "release")
     pure view
 
-installServer :: Application -> Text -> Text -> FilePath -> IO ()
+installServer :: Application -> Text -> GuestScript -> FilePath -> IO ()
 installServer application readyAddress guestScript directory = do
     closing <- readIORef (quitting application)
     unless closing $ do
@@ -618,9 +692,10 @@ installServer application readyAddress guestScript directory = do
         installClientPreferences application view readyAddress directory
         loadURL view readyAddress
         attempt <- readIORef (attemptNumber application)
-        worker <- async $ threadDelay 35000000 >> postAttempt application attempt (do
+        worker <- async $ Clock.after (pulse application) workspaceLoadDelay >> postAttempt application attempt (do
             selection <- readIORef (selectedRoot application)
-            when (selection==Just directory) $ recoverStartup application "Your workspace did not load within 35 seconds. Your saved storage selection is unchanged.")
+            when (selection==Just directory) $
+                recoverStartup application "Your workspace did not load within 35 seconds. Your saved storage selection is unchanged.")
         writeIORef (startup application) (Just worker)
 
 recoverStartup :: Application -> Text -> IO ()
@@ -641,7 +716,7 @@ recoverStartup application message = do
                     Right _ -> message
             post application $ do
                 writeIORef (address application) ""
-                void (replaceBrowser application "about:blank" "")
+                void (replaceBrowser application "about:blank" (GuestScript ""))
                 writeIORef (recoveryError application) (Just detail)
                 writeIORef (localLoaded application) True
                 loadBootstrap application
@@ -670,7 +745,7 @@ startSelected application requestedChoice directory = mask $ \unmask -> do
                     (_,readyAddress) <- restore (startServer application choice (runtime application) selected)
                     postCurrent $ do
                         writeIORef (address application) readyAddress
-                        installServer application readyAddress guestScript selected
+                        installServer application readyAddress (GuestScript guestScript) selected
                             `catch` (\(e :: SomeException) -> recoverStartup application (T.pack (storageMessage e)))
         writeIORef (startup application) (Just worker)
 
@@ -702,8 +777,8 @@ loadPreferences config path = do
         if legacy == nullPtr then (,) <$> new "NSMutableDictionary" <*> pure False
           else (,) <$> obj0 legacy "mutableCopy" <*> pure True
 
-writeClientPreference :: Application -> Text -> Text -> IO ()
-writeClientPreference application key value = modifyMVarMasked_ (preferencesDirty application) $ \dirty -> do
+writeClientPreference :: Application -> Preference -> IO ()
+writeClientPreference application (Preference key value) = modifyMVarMasked_ (preferencesDirty application) $ \dirty -> do
     name <- str key
     content <- str value
     previous <- obj1 (clientPreferences application) "objectForKey:" name
@@ -717,7 +792,7 @@ saveWindowFrame application = unless (fixture application) $ do
     win <- readIORef (windowRef application)
     when (win /= nullPtr) $ do
         frame <- obj0 win "stringWithSavedFrame" >>= string
-        writeClientPreference application "workspace-frame" frame
+        writeClientPreference application (Preference "workspace-frame" frame)
 
 flushPreferences :: Application -> IO ()
 flushPreferences application = modifyMVarMasked_ (preferencesDirty application) $ \dirty -> do
@@ -734,7 +809,7 @@ updateCommand :: Application -> HostCommand -> IO (Maybe HostReply)
 updateCommand application command = do
     server <- readIORef (child application) >>= maybe (fail "Application server is not running") pure
     reader <- maybe (fail "Application output reader unavailable") pure (serverDrain server)
-    Update.sendUpdateCommand (updateGuard server) (serverInput server) (updateReplies server) reader command
+    Update.sendUpdateCommand (pulse application) (updateGuard server) (serverInput server) (updateReplies server) reader command
 
 reportUpdate :: Application -> Update.UpdateNotice -> IO ()
 reportUpdate application state = do
@@ -747,17 +822,17 @@ handleUpdate application command = unless (fixture application) $ case command o
         offer <- Update.updateOffer
         post application $ reportUpdate application offer
     "start" -> beginUpdate application
-    _ -> pure ()
+    other -> hPutStrLn stderr ("Ignoring unknown update command: " ++ T.unpack other)
 
 beginUpdate :: Application -> IO ()
 beginUpdate application = do
     busy <- atomicModifyIORef' (starting application) (\value -> (True,value))
     if busy then reportUpdate application Update.UpdateBlocked else do
-        saved <- Update.tryUpdate (saveWindowFrame application)
+        saved <- trySynchronous (saveWindowFrame application)
         case saved of
             Left _ -> writeIORef (starting application) False >> reportUpdate application Update.UpdateFailed
             Right () -> void $ async $ do
-                result <- Update.tryUpdate $ do
+                result <- trySynchronous $ do
                     server <- readIORef (child application) >>= maybe (fail "Open a Workspace before updating") pure
                     config <- configDirectory
                     let stop = do
@@ -769,12 +844,16 @@ beginUpdate application = do
                         , Update.commandHost=updateCommand application
                         , Update.savePreferences=flushPreferences application
                         , Update.stopHost=stop
+                        , Update.handoffClock=pulse application
                         } UpdateRoots {dataRoot=serverDirectory server, configRoot=config}
                 post application $ case result of
                     Left problem -> do
                         writeIORef (starting application) False
                         connected <- not . T.null <$> readIORef (address application)
-                        if connected then reportUpdate application (case fromException problem of Just Update.UpdateBusy -> Update.UpdateBlocked; Nothing -> Update.UpdateFailed)
+                        let outcome = case fromException problem of
+                                Just Update.UpdateBusy -> Update.UpdateBlocked
+                                Nothing -> Update.UpdateFailed
+                        if connected then reportUpdate application outcome
                           else recoverStartup application (T.pack (displayException problem))
                     Right () -> do
                         terminate <- sel "terminate:"

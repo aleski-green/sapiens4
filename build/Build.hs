@@ -31,14 +31,15 @@ main = do
   createDirectoryIfMissing True platformBuild
   callProcess "windres" ["-I",root</>"environments/windows",root</>"environments/windows/resources.rc","-O","coff","-o",platformBuild</>"windows-resources.o"]
  let cabal options = callProcess "cabal" (["--project-file="<>root</>"build/cabal.project","--builddir="<>build]++options)
- cabal (["build"]++buildFlags++map ("exe:"++) (filter (/="sapiens-windows") targets)++
+ let windowsHost = "sapiens-windows"
+ cabal (["build"]++buildFlags++map ("exe:"++) (filter (/=windowsHost) targets)++
   ["--ghc-options=-optc-mmacosx-version-min=13.0 -optl-mmacosx-version-min=13.0" | os=="darwin"])
- -- The desktop resource already contains the application's DPI/UAC manifest.
- when (os=="mingw32") $ cabal (["build","exe:sapiens-windows","--ghc-options=-fno-gen-manifest"]++buildFlags)
+ when (os=="mingw32") $ cabal (["build","exe:"<>windowsHost,"--ghc-options=-fno-gen-manifest"]++buildFlags)
  createDirectoryIfMissing True (root </> ".build/bin")
  createDirectoryIfMissing True (root </> ".build/domain")
  forM_ targets $ \name -> do
-  source <- trim <$> readProcess "cabal" (["--project-dir="<>root</>"build","--project-file=cabal.project","--builddir="<>build,"list-bin","exe:"<>name]++buildFlags) ""
+  let listing = ["--project-dir="<>root</>"build","--project-file=cabal.project","--builddir="<>build,"list-bin","exe:"<>name]
+  source <- trim <$> readProcess "cabal" (listing++buildFlags) ""
   let destination = root </> (if name=="sapiens-domain" then ".build/domain" else ".build/bin") </> name<>suffix
   copyFile source (destination<>".installing")
   renameFile (destination<>".installing") destination
@@ -47,9 +48,10 @@ main = do
    "x86_64" -> pure "win-x64"
    "aarch64" -> pure "win-arm64"
    _ -> fail ("Unsupported Windows architecture: "<>arch)
-  -- Windows PowerShell must not inherit PowerShell 7's incompatible modules.
   unsetEnv "PSModulePath"
-  callProcess "powershell" ["-NoProfile","-ExecutionPolicy","Bypass","-File",root</>"environments/windows/webview2.ps1","-Runtime",runtime,"-Destination",root</>".build/bin"]
+  callProcess "powershell"
+   ["-NoProfile","-ExecutionPolicy","Bypass","-File",root</>"environments/windows/webview2.ps1"
+   ,"-Runtime",runtime,"-Destination",root</>".build/bin"]
  callProcess (root </> ".build/bin/sapiens4"<>suffix) ["build-ui"]
 trim :: String -> String
 trim = dropWhileEnd (`elem` "\r\n \t") . dropWhile (`elem` "\r\n \t")

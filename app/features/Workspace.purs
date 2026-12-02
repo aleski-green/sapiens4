@@ -39,7 +39,6 @@ bookmark m tab = A.find (\b -> b.url == tab.url && matching b == Just tab.id) $ 
     Just t -> Just t
     Nothing -> A.find ((b.url == _) <<< _.url) (M.tabs m)
 
--- Only structural HTML is rendered. Attributes from a note never become app event handlers.
 memoNode :: String -> Json -> V.Html
 memoNode base node =
   let tag = D.s "tag" node
@@ -130,10 +129,8 @@ view m = V.node "main" [V.cls "workspace",V.id "workspace-panel",V.label "Agent 
 sync :: IdleTabs.Timers -> M.Model -> Effect Unit
 sync timers m = when (m.env.native) do
   box <- Platform.measure "#workspace-content"
-  background <- B.cssProperty ".workspace" "--sapi-bg"
-  foreground <- B.cssProperty ".workspace" "--sapi-ink"
-  -- Memo HTML is already decoded as UTF-8 by the host and rendered in
-  -- Workspace. A native file view would guess the charset a second time.
+  background <- B.cssProperty (B.Selector ".workspace") "--sapi-bg"
+  foreground <- B.cssProperty (B.Selector ".workspace") "--sapi-ink"
   let guestTabs owner workspace = workspace {tabs=A.filter (not <<< M.isMemoTab (M.notes m owner)) workspace.tabs}
       workspaces = if native m then O.mapWithKey guestTabs m.workspaces else O.empty
       active = M.activeTab m
@@ -145,5 +142,8 @@ sync timers m = when (m.env.native) do
       sourceFor _ = Nothing
   let workspaceReady = m.localAvailable && m.snapshotContent /= Nothing && m.snapshot.corpora.id == (M.activeRecord m).id
   let workspaceShellReady = m.localAvailable && not (A.null m.records) && (M.activeRecord m).location == X.Remote
-  B.nativeMessage $ D.json {workspaceReady, workspaceShellReady, workspaces, owner: if native m then m.selected else "", active:active.id, visible, dark: m.theme == "dark", background, foreground, captionBackground: background, rect:{x:box.x,y:box.y,width:box.width,height:box.height}}
+  B.nativeMessage $ D.json
+    { workspaceReady, workspaceShellReady, workspaces, owner: if native m then m.selected else "", active:active.id, visible
+    , dark: M.darkTheme m.theme, background, foreground, captionBackground: background
+    , rect:{x:box.x,y:box.y,width:box.width,height:box.height}}
   IdleTabs.observe timers (if visible then Just {owner:m.selected, id:active.id, epoch:m.epoch} else Nothing) sourceFor

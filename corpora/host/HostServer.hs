@@ -41,7 +41,9 @@ import Network.Wai.Handler.Warp
 import qualified Network.Socket as Socket
 
 
-data Host = Host { hostPort :: Int, hostService :: Service, hostStop :: IO (), hostActivate :: IO (), hostBusy :: IO Bool, hostQuiesce :: IO Bool, hostResume :: IO (), hostPrepareReady :: IO () }
+data Host = Host
+ { hostPort :: Int, hostService :: Service, hostStop :: IO (), hostActivate :: IO ()
+ , hostBusy :: IO Bool, hostQuiesce :: IO Bool, hostResume :: IO (), hostPrepareReady :: IO () }
 listenLoopback :: Int -> IO (Socket.Socket,Int)
 listenLoopback port = Socket.withSocketsDo $ do
  sock <- Socket.socket Socket.AF_INET Socket.Stream Socket.defaultProtocol
@@ -51,26 +53,38 @@ listenLoopback port = Socket.withSocketsDo $ do
   Socket.listen sock 128
   Socket.SockAddrInet assigned _ <- Socket.getSocketName sock
   pure (sock,fromIntegral assigned)
-startHost :: Maybe Bool -> FilePath -> Int -> Bool -> IO Host
-startHost consent root port preparing = mask $ \restore -> do
+data RequestedStorage = NewStorage | ExistingStorage | OtherStorage deriving Eq
+
+requestedStorage :: String -> RequestedStorage
+requestedStorage mode = case mode of
+ "new" -> NewStorage
+ "existing" -> ExistingStorage
+ _ -> OtherStorage
+
+startHost :: Maybe Bool -> FilePath -> Int -> Start -> IO Host
+startHost consent root port start = mask $ \restore -> do
  mode <- lookupEnv "SAPIENS_STORAGE_MODE"
  exists <- doesFileExist (root </> "corpora-identity.json")
- let choice = if mode==Just "existing" || mode==Nothing && exists then AttachExisting else StartNew
- gate <- newAdmission preparing
+ let choice = case requestedStorage <$> mode of
+      Just ExistingStorage -> AttachExisting
+      Nothing | exists -> AttachExisting
+      _ -> StartNew
+ gate <- newAdmission start
  reporter <- newIORef Nothing
  args <- getArgs
  desktopPid <- lookupEnv "SAPIENS_DESKTOP_PID"
+ clock <- Clock.start
  let context = if "--desktop" `elem` args || desktopPid/=Nothing then Telemetry.Desktop else Telemetry.Headless
      startReporter = do
       current <- readIORef reporter
       case current of
        Just _ -> pure ()
-       Nothing -> Telemetry.openTelemetry context consent >>= writeIORef reporter . Just
+       Nothing -> Telemetry.openTelemetry clock context consent >>= writeIORef reporter . Just
      closeReporter = readIORef reporter >>= mapM_ Telemetry.closeTelemetry
- clock <- Clock.start
- browser <- newBrowserCrypto
- unless preparing startReporter
- (assigned,host) <- restore (openLocal clock gate reporter browser (not preparing) choice root port False) `onException` (closeReporter `finally` Clock.stop clock)
+ browser <- newBrowserCrypto clock
+ when (start == Serving) startReporter
+ (assigned,host) <- restore (openLocal clock gate reporter browser (start == Serving) choice root port False)
+  `onException` (closeReporter `finally` Clock.stop clock)
  headless <- newMVar Nothing
  let service = registryService (localRegistry host)
      startBrowser = when (context==Telemetry.Headless) $ modifyMVar_ headless $
@@ -96,7 +110,7 @@ startHost consent root port preparing = mask $ \restore -> do
       occupied <- busyHosts
       when occupied (openAdmission gate)
       pure (not occupied)
- unless preparing startBrowser `onException` stopLocal host
+ when (start == Serving) startBrowser `onException` stopLocal host
  let stop = stopBrowser `finally` (stopLocal host `finally` (closeReporter `finally` Clock.stop clock))
  pure (Host assigned service stop activate busyHosts (quiesce `onException` openAdmission gate) (openAdmission gate) prepare)
 
@@ -106,10 +120,11 @@ holdOpen pending = do
  WS.withPingThread conn 25 (pure ()) (forever (void (WS.receiveDataMessage conn)))
   `catch` \(_::WS.ConnectionException) -> pure ()
 
-openLocal :: Clock.Clock -> Admission -> IORef (Maybe Telemetry.Telemetry) -> BrowserCrypto -> Bool -> StorageChoice -> FilePath -> Int -> Bool -> IO (Int,LocalHost)
+openLocal :: Clock.Clock -> Admission -> IORef (Maybe Telemetry.Telemetry) -> BrowserCrypto
+ -> Bool -> StorageChoice -> FilePath -> Int -> Bool -> IO (Int,LocalHost)
 openLocal clock gate reporterRef browser startWorkers choice root requested managed = do
  mode <- lookupEnv "SAPIENS_STORAGE_MODE"
- let report phase = when (not managed && mode `elem` [Just "new",Just "existing"]) (putStrLn phase)
+ let report phase = when (not managed && maybe False ((/=OtherStorage) . requestedStorage) mode) (putStrLn phase)
  report openingStorage
  bracketOnError (Service.openService clock gate reporterRef choice root) Service.closeService $ \service -> do
   opened@(_,host) <- start service
@@ -126,11 +141,13 @@ openLocal clock gate reporterRef browser startWorkers choice root requested mana
         running <- readMVar activated
         snd <$> openLocal clock gate reporterRef browser running selection path 0 True
    registry <- newRegistry service bridge child
-   onboarding <- if managed then pure Nothing else Just <$> O.openOnboarding (repositoryRoot service)
+   onboarding <- if managed then pure Nothing else Just <$> O.openOnboarding (repositoryRoot service) (serviceClock service)
    shutdown <- newEmptyMVar
    ready <- newEmptyMVar
    let settings = setServerName "Sapiens4" $ setPort port $ setHost "127.0.0.1" $ setGracefulCloseTimeout1 1000 $ setGracefulShutdownTimeout (Just 5) $ setInstallShutdownHandler (putMVar shutdown) $ setBeforeMainLoop (putMVar ready ()) defaultSettings
-   worker <- async $ withAsync (watchSnapshotFiles service) $ \watcher -> link watcher >> runSettingsSocket settings socket (application service bridge (if managed then Nothing else Just registry) onboarding port)
+   let exposed = if managed then Nothing else Just registry
+   worker <- async $ withAsync (watchSnapshotFiles service) $ \watcher ->
+    link watcher >> runSettingsSocket settings socket (application service bridge exposed onboarding port)
    void (race (wait worker) (takeMVar ready))
    heartbeat <- newMVar Nothing
    transcriber <- newMVar (pure ())
@@ -141,11 +158,10 @@ openLocal clock gate reporterRef browser startWorkers choice root requested mana
          reporter <- readIORef (serviceTelemetry service)
          forM_ reporter $ \telemetry -> Telemetry.emit telemetry Telemetry.AppStarted
          when (choice==StartNew) (emitTelemetry service Telemetry.CorporaCreated)
-         let ticksPerMinute = 120
-             heartbeatTicks = ticksPerMinute * round (Telemetry.heartbeatInterval / 60)
-         task <- Clock.subscribe clock $ \tick -> when (tick `mod` ticksPerMinute==0) $
+         let heartbeatEvery = Clock.seconds (60 * round (Telemetry.heartbeatInterval / 60))
+         task <- Clock.subscribe clock $ \tick -> when (Clock.every (Clock.seconds 60) tick) $
           forM_ reporter $ \telemetry -> do
-           when (tick `mod` heartbeatTicks==0) (Telemetry.emit telemetry Telemetry.PulseId)
+           when (Clock.every heartbeatEvery tick) (Telemetry.emit telemetry Telemetry.PulseId)
            Telemetry.requestFlush telemetry
          modifyMVar_ heartbeat (const (pure (Just task)))
         startBridge bridge
@@ -159,7 +175,6 @@ openLocal clock gate reporterRef browser startWorkers choice root requested mana
         readMVar heartbeat >>= mapM_ cancel
         readMVar shutdown >>= id
         readMVar transcriber >>= id
-        -- Children can retain Windows socket handles until their work is stopped.
         Service.closeService service
         void (waitCatch worker)
         Socket.close socket
@@ -173,7 +188,7 @@ localRequest port write headers = do
      allowed = map (TE.encodeUtf8 . (<> ":"<>T.pack (show port))) ["127.0.0.1","localhost"]
  check (maybe False (`elem` allowed) host) 403 "Loopback host required"
  check (originHeader==Nothing || originHeader==(("http://" <>) <$> host)) 403 "Same-origin request required"
- when write (check (lookup "X-Sapiens-Local" headers==Just "1" && fmap (B.takeWhile (/=59)) (lookup hContentType headers)==Just "application/json") 403 "Local JSON request required")
+ when write (check (localIntent headers && jsonContent headers) 403 "Local JSON request required")
 
 application :: Service -> Bridge -> Maybe Registry -> Maybe O.Onboarding -> Int -> Application
 application service bridge registry onboarding port req respond
@@ -188,7 +203,7 @@ application service bridge registry onboarding port req respond
  | ["api","host","crypto"] <- pathInfo req = do
     result <- try $ do
      validated (localRequest port False (requestHeaders req))
-     require (requestMethod req == "GET" && B.null (rawQueryString req)) 403 "Local crypto endpoint required"
+     require (requestMethod req == methodGet && B.null (rawQueryString req)) 403 "Local crypto endpoint required"
      when (isWebSocketsReq req) $
       require (lookup hOrigin (requestHeaders req) /= Nothing) 403 "Same-origin crypto window required"
     case result of
@@ -212,7 +227,6 @@ application service bridge registry onboarding port req respond
       (updatesSocket s) (\_ send -> send (jsonResponse 400 (obj [("error",str "WebSocket upgrade required")]))) req respond
  | otherwise = httpApplication service bridge registry onboarding port req respond
 
--- One metadata sampler per service, asleep when no window is subscribed.
 watchSnapshotFiles :: Service -> IO ()
 watchSnapshotFiles s = do
  previous <- newIORef M.empty
@@ -225,26 +239,31 @@ watchSnapshotFiles s = do
        when (old/=current) (notifyChange s)
  bracket (Clock.subscribe (serviceClock s) sample) cancel wait
 
+updateInterval :: Clock.Duration
+updateInterval = Clock.seconds 60
+
 updatesSocket :: Service -> WS.ServerApp
 updatesSocket s pending = do
  conn <- WS.acceptRequest pending
  let count f = atomically (modifyTVar' (updateSubscribers s) f)
-     send previous = do
-      atomically $ readTVar (serviceRevision s) >>= STM.check . (/= previous)
+     changed previous = atomically $ readTVar (serviceRevision s) >>= STM.check . (/= previous)
+     pulse previous = WS.sendTextData conn (encode (obj [("pulse",Bool True)])) >> send previous
+     publish () = do
       revision <- readTVarIO (serviceRevision s)
       WS.sendTextData conn (encode revision)
       send revision
+     send previous = Clock.within (serviceClock s) updateInterval (changed previous) >>= maybe (pulse previous) publish
  bracket_ (count (+1)) (count (subtract 1)) $ WS.withPingThread conn 25 (pure ()) $
   race_ (send (-1)) (void (WS.receiveDataMessage conn))
 
 httpApplication :: Service -> Bridge -> Maybe Registry -> Maybe O.Onboarding -> Int -> Application
-httpApplication service bridge registry onboarding port req respond = respond =<< respondError (admitted service (requestMethod req /= "GET") $ do
+httpApplication service bridge registry onboarding port req respond = respond =<< respondError (admitted service (requestMethod req /= methodGet) $ do
  let method = TE.decodeUtf8 (requestMethod req)
      path = TE.decodeUtf8 (rawPathInfo req)
      target = requestTarget req
      write = method `elem` ["POST","PUT"]
  validated (localRequest port write (requestHeaders req))
- body <- if write then Just <$> bodyObject (if "/attachments" `T.isSuffixOf` path then 15000000 else 2000000) req else pure Nothing
+ body <- if write then Just <$> bodyObject (serviceClock service) (if "/attachments" `T.isSuffixOf` path then 15000000 else 2000000) req else pure Nothing
  let data_ = maybe empty id body
  if "/api/host" `T.isPrefixOf` path && maybe False (const True) registry then do
   r <- maybe (failure 404 "Host registry unavailable") pure registry
@@ -296,5 +315,5 @@ httpApplication service bridge registry onboarding port req respond = respond =<
       _ -> failure 404 "Not found"
     pure (jsonResponse (if "/pair" `T.isSuffixOf` path then 201 else 200) value)
    else do
-    (code,raw,mime) <- Service.dispatch Telemetry.Direct service method target body
+    (code,raw,mime) <- Service.dispatch Telemetry.Direct service (Service.Route method target) body
     pure (response code raw mime))

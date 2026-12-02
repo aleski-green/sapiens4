@@ -1,4 +1,4 @@
-module Admission (Admission, newAdmission, withAdmission, closeAdmission, openAdmission, admissionOpen) where
+module Admission (Admission, Start(..), newAdmission, withAdmission, closeAdmission, openAdmission, admissionOpen) where
 
 import Control.Concurrent.STM
 import Control.Exception
@@ -6,14 +6,20 @@ import Control.Exception
 data Phase = Preparing | Open | Closed deriving Eq
 newtype Admission = Admission (TVar (Phase, Int))
 
-newAdmission :: Bool -> IO Admission
-newAdmission preparing = Admission <$> newTVarIO (if preparing then Preparing else Open, 0)
+data Start = Serving | PreparingUpdate deriving Eq
+
+newAdmission :: Start -> IO Admission
+newAdmission start = Admission <$> newTVarIO (phase start, 0)
+ where
+ phase Serving = Open
+ phase PreparingUpdate = Preparing
 
 withAdmission :: Admission -> Bool -> IO a -> IO (Maybe a)
 withAdmission (Admission state) write action = mask $ \restore -> do
  accepted <- atomically $ do
   (phase, count) <- readTVar state
-  if phase == Open || phase == Preparing && not write
+  let admits = phase == Open || phase == Preparing && not write
+  if admits
    then writeTVar state (phase, count + 1) >> pure True
    else pure False
  if not accepted then pure Nothing else

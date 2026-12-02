@@ -1,11 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE CPP #-}
-module Service (Service, APIError(..), openService, busyService, prepareService, prepareUpdatedService, startService, closeService, serviceRoot, attachEndpoint, dispatch, corporaIdentity) where
+module Service
+ ( Service, APIError(..), openService, busyService, prepareService, prepareUpdatedService, startService
+ , closeService, serviceRoot, attachEndpoint, Route(..), dispatch, corporaIdentity ) where
 
 import Control.Concurrent
 import Admission
-import Control.Concurrent.STM (newTVarIO, readTVarIO)
+import Control.Concurrent.STM (atomically, newTVarIO, readTVar, readTVarIO, retry)
+import Cancellation (isCancelled)
 import Control.Concurrent.Async
 import Control.Exception
 import Control.Monad
@@ -61,7 +64,9 @@ openService clock gate telemetry choice path = do
       exists <- doesFileExist identityPath
       unless exists $ do i<-UUID.toText <$> UUID.nextRandom; writeJSON identityPath (obj [("version",num 1),("corpora_id",str i)])
       identity <- readJSON identityPath empty
-      require (get identity "version"==num 1 && maybe False ((==at identity "corpora_id") . UUID.toText) (UUID.fromText (at identity "corpora_id"))) 409 "Invalid CORPORA identity. Restore corpora-identity.json from backup."
+      let saved = at identity "corpora_id"
+          canonical = maybe False ((==saved) . UUID.toText) (UUID.fromText saved)
+      require (get identity "version"==num 1 && canonical) 409 "Invalid CORPORA identity. Restore corpora-identity.json from backup."
       pure (at identity "corpora_id")
  corporaId <- prepareIdentity `onException` unlockFile lock
  store <- Migrations.openCorpora root `onException` unlockFile lock
@@ -70,7 +75,7 @@ openService clock gate telemetry choice path = do
       guard <- newMVar ()
       stopping <- newIORef False
       worker <- newMVar Nothing
-      runs <- newMVar M.empty
+      runs <- newTVarIO M.empty
       lease <- newIORef Nothing
       endpoint <- newIORef ""
       pulse <- newIORef empty
@@ -79,7 +84,8 @@ openService clock gate telemetry choice path = do
       subscribers <- newTVarIO 0
       files <- newIORef Set.empty
       voicePieces <- newIORef M.empty
-      let s=Service gate root repo guard lock stopping worker runs lease endpoint pulse actors store clock revision subscribers files voicePieces telemetry corporaId
+      let s=Service gate root repo guard lock stopping worker runs lease endpoint pulse actors store clock
+             revision subscribers files voicePieces telemetry corporaId
       ensureEnvironment s
       A.transaction store $ do
        rows <- DB.agents s
@@ -91,12 +97,15 @@ openService clock gate telemetry choice path = do
        mapM_ (ensureAgent s) agents
        chief <- DB.mainAgent s
        d <- directory s
-       saveDirectory s $ foldl (\dir row -> let a=at row "id"; entry=get dir a in put a (put "parent" (if a==chief then Null else get entry "parent" `fallback` str chief) entry) dir) d agents
+       let parentOf a entry = if a==chief then Null else get entry "parent" `fallback` str chief
+           place dir row = let a=at row "id" in put a (put "parent" (parentOf a (get dir a)) (get dir a)) dir
+       saveDirectory s $ foldl place d agents
        mapM_ (E.recover s . (`at` "id")) agents
        savedPulse <- DB.singleton s DB.SystemPulse
        identityPulse <- if has savedPulse "pulse" then pure (at savedPulse "pulse") else ("pulse_" <>) <$> newId
        cfg <- corporaSettings s
-       writeIORef pulse (obj [("id",str identityPulse),("running",Bool (corporaStatus cfg==Active)),("numbers",merge (obj [(k,num 0) | k<-["bpm120"]]) (get savedPulse "numbers"))])
+       let numbers = merge (obj [(k,num 0) | k<-["bpm120"]]) (get savedPulse "numbers")
+       writeIORef pulse (obj [("id",str identityPulse),("running",Bool (corporaStatus cfg==Active)),("numbers",numbers)])
        recoverVoice s
        D.reconcileWorks s
        GC.reconcileGroups s
@@ -126,13 +135,15 @@ startService = E.startExecution
 
 busyService :: Service -> IO Bool
 busyService s = locked s $ do
- runs <- readMVar (serviceRuns s)
+ runs <- readTVarIO (serviceRuns s)
  turns <- DB.turns s
  works <- D.readWorks s
  voices <- busyVoice s
  groups <- GC.hasQueuedGroups s
- pure (voices || groups || not (M.null runs) || any (\t -> at t "status" `elem` ["queued","running","output_pending"]) turns
-       || any (any ((`elem` [D.CallQueued,D.CallRunning]) . D.callState) . D.workCalls) works)
+ let turnBusy t = at t "status" `elem` ["queued","running","output_pending"]
+     workBusy = any ((`elem` [D.CallQueued,D.CallRunning]) . D.callState) . D.workCalls
+     working = not (M.null runs) || any turnBusy turns || any workBusy works
+ pure (voices || groups || working)
 closeService :: Service -> IO ()
 closeService s = do
  already <- atomicModifyIORef' (serviceStopping s) (\old -> (True,old))
@@ -141,8 +152,7 @@ closeService s = do
   worker <- swapMVar (serviceWorker s) Nothing
   mapM_ cancel worker
   E.stopRuns s
-  let awaitRuns = do runs<-readMVar (serviceRuns s); unless (M.null runs) (threadDelay 50000 >> awaitRuns)
-  awaitRuns
+  atomically (readTVar (serviceRuns s) >>= \runs -> unless (M.null runs) retry)
   (do chief <- DB.mainAgent s
       DB.record s [chief] "corpora" "system.stopped" empty "system" Nothing)
    `finally` (A.closeStore (serviceStore s) `finally` unlockFile (serviceFileLock s))
@@ -173,14 +183,13 @@ snapshotUnlocked s = do
   let a=at row "id"
   notes <- memoMetadata (workspaceRoot s a)
   pure (a,obj [("manager",get (get dir a) "parent"),("notes",notes)])
- runs <- M.elems <$> readMVar (serviceRuns s)
+ runs <- M.elems <$> readTVarIO (serviceRuns s)
  activity <- forM runs $ \run -> do
   value <- readIORef (runActivity run)
-  stopping <- readIORef (runCancel run)
+  stopping <- atomically (isCancelled (runCancel run))
   pure (run,merge value (obj [("turn",str (runIdText (runId run))),("stopping",Bool stopping),("agencyKind",str "chatInput"),("slot",num (runSlot run))]))
  let groupTurns=M.fromList [(at request "id",at g "id") | g<-groups,request<-items g "requests"]
      projected=[maybe t (\gid->put "group" (str gid) t) (M.lookup (at t "id") groupTurns) | t<-turns]
- -- Watch metadata for inputs that may be edited without going through the API.
  binary <- blindly s
  let notes = [workspaceRoot s (at row "id") </> f | row <- rows ++ groups, f <- ["Notes.html","Notes.history.json"]]
      documents = [T.unpack (at t "path") | (_,w) <- pairs (get prefs "workspaces"), t <- items w "tabs", has t "path"]
@@ -198,7 +207,7 @@ validatePreferences rows groups d = do
  check (get d "panel" `fallback` str "chat" `elem` map str ["chat","tasks","notes","work","updates"]) 400 "Unknown panel"
  check (get d "scope" `fallback` str "all" `elem` map str ["all","sapis","groups"]) 400 "Unknown view"
  forM_ (pairs (get d "panes")) $ \(k,v) -> check (k `elem` ["sidebar","chat","workspace"] && (case v of Bool _->True; _->False)) 400 "Invalid panel visibility"
- forM_ (pairs (get d "drafts")) $ \(_,v) -> check (case v of String t->T.length t<=16000; _->False) 400 "Invalid draft"
+ forM_ (pairs (get d "drafts")) $ \(_,v) -> check (case v of String t->T.length t<=maxTextLength; _->False) 400 "Invalid draft"
 
 savePreferences :: Service -> Value -> IO Value
 savePreferences s d = do
@@ -217,13 +226,16 @@ yokeHistory s query = do
  source <- loadValue s environmentKey (Nothing :: Maybe EnvironmentRecord)
  page <- K.historyPage (serviceStore s) after yokeHistoryLimit
  pure (obj [("environment",toJSON (environmentId <$> source)),("appends",toJSON (map shareable page))])
-dispatch :: Telemetry.RequestTransport -> Service -> Text -> Text -> Maybe Value -> IO (Int,BL.ByteString,Text)
-dispatch _ s "PUT" "/api/model-settings" body = do
+
+data Route = Route Text Text
+
+dispatch :: Telemetry.RequestTransport -> Service -> Route -> Maybe Value -> IO (Int,BL.ByteString,Text)
+dispatch _ s (Route "PUT" "/api/model-settings") body = do
  requested <- decodeValue 400 (fromMaybe Null body)
  Provider.validateModelSettingsDraft s requested
  saved <- locked s (saveModelSettings s requested)
  pure (200,encode saved,"application/json; charset=utf-8")
-dispatch transport s method target body = locked s $ do
+dispatch transport s (Route method target) body = locked s $ do
  let (path,query)=T.breakOn "?" target; parts=filter (not . T.null) (T.splitOn "/" path); write=method `elem` ["POST","PUT"]; d=fromMaybe Null body
  when write $ require (case d of Object _->True; _->False) 400 "Expected a JSON object"
  cfg <- corporaSettings s
@@ -236,14 +248,15 @@ dispatch transport s method target body = locked s $ do
    maybe (pure (obj [("enabled",Bool False),("available",Bool False)])) (fmap toJSON . Telemetry.consentView) telemetry
   ("POST",["api","telemetry","heartbeat"]) -> json 202 $ do
    telemetry <- readIORef (serviceTelemetry s)
-   forM_ telemetry $ \reporter ->
-    mapM_ (Telemetry.emit reporter . Telemetry.UIHeartbeat) (TelemetryWire.parseHeartbeat (Just (Telemetry.CorporaId (serviceCorporaId s))) (TelemetryWire.parseClientContext d) d)
+   forM_ telemetry $ \reporter -> do
+    let corpora = Just (Telemetry.CorporaId (serviceCorporaId s))
+    mapM_ (Telemetry.emit reporter . Telemetry.UIHeartbeat) (TelemetryWire.parseHeartbeat corpora (TelemetryWire.parseClientContext d) d)
    pure (obj [("accepted",Bool True)])
   ("GET",["api","model-settings"]) -> json 200 (toJSON <$> readModelSettings s)
   ("GET",["api","providers"]) -> json 200 (Provider.providersView (repositoryRoot s))
   ("GET",["api","health"]) -> json 200 (pure (obj [("status",str "ok"),("provider",str "codex")]))
   ("GET",["api","state"]) -> json 200 (snapshotUnlocked s)
-  ("GET",["api","computer"]) -> json 200 (Computer.computerStatus (repositoryRoot s))
+  ("GET",["api","computer"]) -> json 200 (Computer.computerStatus (serviceClock s) (repositoryRoot s))
   ("GET",["api","corpora"]) -> json 200 (corporaIdentity s)
   ("GET",["api","corpora","operations",operation]) -> json 200 $ do identity<-corporaIdentity s; pure (obj [("applied",Bool (has (toJSON (corporaOperations cfg)) operation)),("corpora",identity)])
   ("PUT",["api","corpora","lifecycle"]) -> json 200 (Mgt.lifecycle s d)
@@ -281,7 +294,7 @@ dispatch transport s method target body = locked s $ do
   ("POST",["api","agents",a,"control"]) -> json 200 (withActor s a Nothing (Mgt.control s a d))
   ("GET",["api","agents",a,"turns",tid,"audit"]) -> json 200 $ do
    void (DB.agent s a)
-   record <- readArchive s a ("runs/"<>tid)
+   record <- readArchive s (ArchiveKey a ("runs/"<>tid))
    require (record/=empty) 404 "Unknown turn audit"
    pure record
   ("POST",["api","agents",a,"turns",tid,action]) -> json 200 (E.turnAction s a tid action)

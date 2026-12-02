@@ -2,6 +2,7 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 module Workspace where
 
+import Platform (ClientOS(..), nativeOS)
 import Control.Exception
 import Control.Monad
 import Data.Aeson hiding (pairs)
@@ -19,7 +20,6 @@ import qualified Data.Text.Encoding as TE
 import Network.URI
 import System.Directory
 import System.FilePath
-import System.Info (os)
 import System.IO (IOMode(ReadMode), withBinaryFile)
 import Types
 import qualified Memo
@@ -34,7 +34,13 @@ expandHome ('~':'/':rest) = (</> rest) <$> getHomeDirectory
 expandHome p = pure p
 fileURL :: FilePath -> Text
 fileURL p = "file://" <> T.pack (escapeURIString (\c -> isUnreserved c || c `elem` ("/:" :: String)) path)
- where path = if os=="mingw32" then (if take 1 (drop 1 p)==":" then "/" else "") ++ map (\c -> if c=='\\' then '/' else c) p else p
+ where
+ path = case nativeOS of
+  Windows -> drive ++ map (\c -> if c=='\\' then '/' else c) p
+  _ -> p
+ drive = case p of
+  _:':':_ -> "/"
+  _ -> ""
 data Destination = LocalFile FilePath | WebLocation Text Text deriving (Eq, Show)
 parseDestination :: Value -> Validation Destination
 parseDestination d = do
@@ -44,7 +50,7 @@ parseDestination d = do
  if has d "path" || maybe False ((=="file:") . uriScheme) uri then do
   when (not (has d "path")) $ check (maybe False (\u -> maybe True ((`elem` ["","localhost"]) . uriRegName) (uriAuthority u)) uri) 400 "Use an HTTP(S) URL or a local file path"
   let decoded=unEscapeString (maybe "" uriPath uri)
-      local=case decoded of '/':drive:':':rest | os=="mingw32" && isAlpha drive -> drive:':':rest; _->decoded
+      local=case decoded of '/':drive:':':rest | nativeOS == Windows && isAlpha drive -> drive:':':rest; _->decoded
   Right (LocalFile (if has d "path" then T.unpack t else local))
  else if t=="about:blank" then Right (WebLocation t "New tab") else
   check (httpURL t) 400 "Use an HTTP(S) URL or a local file path" *>
@@ -58,7 +64,6 @@ destination s a d checkFile = validated (parseDestination d) >>= \location -> ca
   full <- canonicalizePath (if isAbsolute p then p else workspaceRoot s a </> p)
   when checkFile $ doesFileExist full >>= \ok -> require ok 404 "File not found"
   pure (obj [("url",str (fileURL full)),("path",str (T.pack full)),("title",str (T.pack (takeFileName full)))])
--- Links authored inside Notes.html are relative to the owning workspace.
 memoLinkDestination :: Service -> Text -> Value -> IO Value
 memoLinkDestination s owner input = do
  require (not (has input "url" || has input "path")) 400 "Supply one destination"
@@ -76,12 +81,10 @@ workspace s a = do
  p <- DB.singleton s DB.Preferences
  let w = get (get p "workspaces") a
  pure $ obj [("active_tab",get w "activeTab"),("tabs",get w "tabs" `fallback` arr []),("bookmarks",get w "bookmarks" `fallback` arr [])]
--- Older remote clients require these arrays even for bookmark-only workspaces.
 completeWorkspace :: Value -> Value
 completeWorkspace w = merge w (obj [("tabs",get w "tabs" `fallback` arr []),("bookmarks",get w "bookmarks" `fallback` arr [])])
 persistWorkspace :: Service -> Text -> Value -> Value -> IO ()
 persistWorkspace s a w prefs = DB.saveSingleton s DB.Preferences $ merge prefs (obj [("workspaces",put a (completeWorkspace w) (get prefs "workspaces")),("workspace_revision",num (int (get prefs "workspace_revision")+1)),("browser_version",num 1)])
--- A bookmark is cheap metadata. Seeding it never opens a browser tab.
 seedMemoBookmark :: Service -> Text -> IO ()
 seedMemoBookmark s owner = do
  prefs <- DB.singleton s DB.Preferences
@@ -182,7 +185,6 @@ data BrowserObservation = BrowserObservation
  { observedTitle :: Text, observedError :: Text, observedBack :: Bool
  , observedForward :: Bool, observedLoading :: Bool
  }
--- Native clients historically omit fields; keep their established defaults here.
 browserObservation :: Value -> BrowserObservation
 browserObservation input = BrowserObservation (at input "title") (T.take 1000 (at input "error"))
  (boolean (get input "can_back")) (boolean (get input "can_forward")) (boolean (get input "loading"))
@@ -255,13 +257,9 @@ resolveAttachments s a ids checkFiles = do
  when checkFiles $ require (length xs <= 8) 400 "Attach up to 8 distinct items"
  rows <- attachmentIndex s a
  result <- traverse (\i -> maybe (failure 400 "Unknown attachment for this Sapi") pure (Map.lookup i rows)) identities
- -- Each voice draft will be sent in its own message with at most seven other
- -- attachments accompanying the first clip.
  unless checkFiles $ do
   let ordinary = length (filter ((/= "voice") . (`at` "kind")) result)
   require (ordinary + fromEnum (ordinary < length result) <= 8) 400 "Attach up to 8 distinct items"
- -- Sending (checkFiles): a Sapi only ever gets a voice message's words, so it must be
- -- transcribed, and a cancelled recording can never be sent.
  when checkFiles $ forM_ result $ \row -> when (at row "kind" == "voice") $ do
   require (get row "cancelled" /= Bool True) 409 ("This voice message was cancelled: " <> at row "name")
   require (get row "sent" /= Bool True) 409 ("This voice message was already sent: " <> at row "name")
@@ -274,6 +272,4 @@ attachmentPrompt s rows = do
  p <- prompt s "attachments"
  pure (p <> jsonText (arr [describe row | row <- rows]))
  where
- -- A voice message is already transcribed on this computer: the Sapi gets the spoken words,
- -- not the audio file, so it answers the message instead of re-processing the recording.
  describe row = if at row "kind" == "voice" then select ["kind","name","transcript"] row else select ["kind","name","value"] row

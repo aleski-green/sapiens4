@@ -1,9 +1,10 @@
 module Main where
 
 import Collector
-import Control.Concurrent (forkIOWithUnmask, killThread, threadDelay)
+import qualified Clock
+import Control.Concurrent.Async (cancel)
 import Control.Exception (bracket, finally)
-import Control.Monad (forever, void)
+import Control.Monad (void, when)
 import Data.Aeson (eitherDecodeFileStrict)
 import Data.String (fromString)
 import Data.Time.Clock.POSIX (getPOSIXTime)
@@ -17,13 +18,17 @@ main = do
  path <- case args of [file] -> pure file; _ -> fail "Usage: sapiens-telemetry CONFIG.json"
  config <- either fail pure =<< eitherDecodeFileStrict path
  collector <- newCollector config
- let settings = setInstallShutdownHandler installShutdown $ setGracefulShutdownTimeout (Just 5) $ setHost (fromString (bindAddress config)) $ setPort (listenPort config) defaultSettings
-     flushExpired = forever $ do
-      threadDelay 1000000
+ let listening = setHost (fromString (bindAddress config)) (setPort (listenPort config) defaultSettings)
+     settings = setInstallShutdownHandler installShutdown $ setGracefulShutdownTimeout (Just 5) listening
+     flushExpired pulse = when (Clock.every flushInterval pulse) $ do
       now <- getPOSIXTime
       flushCollector collector (due config now)
- (bracket (forkIOWithUnmask (\unmask -> unmask flushExpired)) killThread $ \_ -> runSettings settings (collectorApplication collector))
+ (bracket Clock.start Clock.stop $ \clock ->
+   bracket (Clock.subscribe clock flushExpired) cancel $ \_ -> runSettings settings (collectorApplication collector))
   `finally` flushCollector collector (const True)
+
+flushInterval :: Clock.Duration
+flushInterval = Clock.seconds 1
 
 installShutdown :: IO () -> IO ()
 installShutdown action = do

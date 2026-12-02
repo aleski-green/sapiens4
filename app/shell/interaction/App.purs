@@ -10,14 +10,13 @@ import Control.Promise (toAffE)
 import Data.Argonaut.Core (Json, toString)
 import Data.Array as A
 import Data.Either (Either(..), either)
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Foldable (traverse_)
 import Data.Tuple (Tuple(..))
 import Effect.Aff (Aff, Milliseconds(..), delay, try)
 import Effect.Class (liftEffect)
 import Effect.Exception (message)
 import Effect.Ref as Ref
-import Control.Monad.Rec.Class (forever)
 import Sapiens.Telemetry as Telemetry
 import Halogen as H
 import Halogen.Subscription as HS
@@ -47,39 +46,49 @@ component runtime = H.mkComponent
   }
 
 decodeUpdateNotice :: Json -> Maybe AppUpdateNotice
-decodeUpdateNotice value = case toString value of
-  Just "available" -> Just OfferAvailable
-  Just "none" -> Just OfferHidden
-  Just "updating" -> Just Preparing
-  Just "busy" -> Just Blocked
-  Just "error" -> Just Failed
+decodeUpdateNotice value = toString value >>= updateNotice
+
+updateNotice :: String -> Maybe AppUpdateNotice
+updateNotice notice = case notice of
+  "available" -> Just OfferAvailable
+  "none" -> Just OfferHidden
+  "updating" -> Just Preparing
+  "busy" -> Just Blocked
+  "error" -> Just Failed
   _ -> Nothing
 
 handle :: C.Runtime -> E.Dispatch
 handle runtime input = session input
   where
   dispatch = handle runtime
+  reconnectHostCrypto = void $ H.fork $ void $ H.liftAff $ try $ toAffE B.startHostCrypto
+  checkAppUpdate = do
+    m <- H.get
+    now <- liftEffect B.now
+    when (m.env.native && not (M.remote m) && now - m.appUpdateCheckedAt >= M.appUpdateCheckMillis) do
+      H.modify_ _ {appUpdateCheckedAt=now}
+      liftEffect $ B.nativeMessage $ D.json {appUpdate:"check"}
   session action = case action of
     Initialize -> do
       H.modify_ _ {feedback="Connecting…"}
       void $ H.subscribe $ const Poll <$> Updates.events runtime.updates
-      traverse_ (\(Tuple target event) -> void $ H.subscribe $ (Global <<< Browser.globalEvent event) <$> HS.makeEmitter (B.subscribe target event))
+      let listen (Tuple target event) =
+            void $ H.subscribe $ (Global <<< Browser.globalEvent event) <$> HS.makeEmitter (B.subscribe (B.EventSource target) event)
+      traverse_ listen
         [Tuple "window" "error",Tuple "window" "unhandledrejection",Tuple "window" "resize",Tuple "viewport" "resize",Tuple "window" "online",Tuple "window" "storage",Tuple "window" "pagehide",Tuple "window" "pageshow",Tuple "window" "popstate",Tuple "window" "beforeinstallprompt",Tuple "document" "visibilitychange",Tuple "document" "click"]
-      void $ H.subscribe $ GlobalEvent "keydown" <$> HS.makeEmitter (B.subscribeEvent "document" "keydown")
+      void $ H.subscribe $ GlobalEvent "keydown" <$> HS.makeEmitter (B.subscribeEvent (B.EventSource "document") "keydown")
       void $ H.subscribe $ HS.makeEmitter \emit -> B.subscribeMedia "(prefers-color-scheme: dark)" $ emit RefreshTheme
       void $ H.subscribe $ (NativeReport <<< Browser.nativeReport) <$> HS.makeEmitter (B.callback "sapiensBrowserEvent")
       now <- liftEffect B.now
       savedTheme <- liftEffect $ B.storageRead "sapi-color-theme"
       browserConsent <- liftEffect $ B.storageRead Telemetry.browserConsentKey
-      H.modify_ _ {browserTelemetryEnabled=browserConsent == "true"}
-      H.modify_ \m -> m {now=now,theme=if A.elem savedTheme ["dark","light"] then savedTheme else m.theme}
+      H.modify_ _ {browserTelemetryEnabled=Telemetry.consentGiven browserConsent}
+      H.modify_ \m -> m {now=now,theme=fromMaybe m.theme $ A.find (\known -> Just known == savedTheme) ["dark","light"]}
       m <- H.get
       when (m.env.native && not (M.remote m)) do
         void $ H.subscribe $ HS.makeEmitter \emit ->
           B.callback "sapiensAppUpdate" (traverse_ (emit <<< AppUpdateStatus) <<< decodeUpdateNotice)
-        void $ H.fork $ forever do
-          liftEffect $ B.nativeMessage $ D.json {appUpdate:"check"}
-          H.liftAff $ delay $ Milliseconds 43200000.0
+        checkAppUpdate
       let ios = N.ios m.env
           mobile = ios || D.matches "Android" (m.env.userAgent)
           required = M.remote m && mobile && not (m.env.installed)
@@ -90,9 +99,8 @@ handle runtime input = session input
       unless required $ dispatch LoadRegistry
       E.sync runtime
       dispatch TelemetryTick
-      void $ H.fork $ forever $ H.liftAff (delay $ Milliseconds Telemetry.statusPollMillis) *> dispatch TelemetryTick
     Finalize -> liftEffect $ C.dispose runtime
-    Poll -> dispatch TelemetryTick *> E.runUpdate runtime dispatch U.Poll
+    Poll -> checkAppUpdate *> reconnectHostCrypto *> dispatch TelemetryTick *> E.runUpdate runtime dispatch U.Poll
     TelemetryConsent on -> do
       unless on $ H.modify_ _ {telemetryEnabled=false}
       E.attempt (C.json "/api/host/telemetry" "PUT" (D.json {enabled:on})) \result -> case result of
@@ -103,7 +111,7 @@ handle runtime input = session input
           dispatch TelemetryTick
     BrowserTelemetryConsent on -> do
       unless on $ H.modify_ _ {browserTelemetryEnabled=false}
-      saved <- liftEffect $ B.storageWrite Telemetry.browserConsentKey (show on)
+      saved <- liftEffect $ B.storageWrite (B.StorageKey Telemetry.browserConsentKey) (show on)
       if saved then H.modify_ _ {browserTelemetryEnabled=on,telemetryError=""}
       else H.modify_ _ {browserTelemetryEnabled=false,telemetryError="Could not save browser consent. The last saved setting applies after reload."}
       dispatch TelemetryTick
@@ -112,12 +120,15 @@ handle runtime input = session input
       now <- liftEffect B.now
       checked <- liftEffect $ Ref.read runtime.telemetryChecked
       let host = if M.remote m then m.active else "local"
-      when ((not (M.remote m) || (m.active /= "" && M.online m)) && (host /= checked.host || now-checked.at >= Telemetry.statusPollMillis)) do
+      let reachable = not (M.remote m) || (m.active /= "" && M.online m)
+          stale = host /= checked.host || now-checked.at >= Telemetry.statusPollMillis
+      when (reachable && stale) do
         liftEffect $ Ref.write {at:now,host} runtime.telemetryChecked
         E.attempt (if M.remote m then E.api runtime m "/api/telemetry" "GET" D.null else C.json "/api/host/telemetry" "GET" D.null) \result -> do
           case result of
-            Left _ -> pure unit
-            Right value -> H.modify_ _ {telemetryEnabled=D.b "enabled" value,telemetryInterval=D.n "heartbeat_interval_ms" value,telemetryError=D.s "error" value}
+            Left failure -> H.modify_ _ {telemetryError=message failure}
+            Right value ->
+              H.modify_ _ {telemetryEnabled=D.b "enabled" value,telemetryInterval=D.n "heartbeat_interval_ms" value,telemetryError=D.s "error" value}
           telemetryHeartbeat
       telemetryHeartbeat
     Copy text caption -> do
@@ -143,7 +154,7 @@ handle runtime input = session input
     RefreshTheme -> do
       saved <- liftEffect $ B.storageRead "sapi-color-theme"
       env <- liftEffect Platform.environment
-      H.modify_ _ {theme=if A.elem saved ["dark","light"] then saved else if env.dark then "dark" else "light"}
+      H.modify_ _ {theme=fromMaybe (if env.dark then "dark" else "light") $ A.find (\known -> Just known == saved) ["dark","light"]}
       E.sync runtime
     Theme -> H.get >>= \m -> E.runUpdate runtime dispatch $ U.SetTheme $ if m.theme == "dark" then "light" else "dark"
     Persist -> E.runUpdate runtime dispatch U.Persist
@@ -272,7 +283,9 @@ handle runtime input = session input
     now <- liftEffect B.now
     previous <- liftEffect $ Ref.read runtime.telemetryHeartbeat
     permitted <- liftEffect $ Telemetry.deviceConsent m.browserTelemetryEnabled env
-    when (Telemetry.heartbeatDue m.telemetryEnabled permitted m.telemetryInterval previous now env && (not (M.remote m) || (m.active /= "" && M.online m))) do
+    let reachable = not (M.remote m) || (m.active /= "" && M.online m)
+    when (Telemetry.heartbeatDue m.telemetryEnabled permitted m.telemetryInterval previous now env && reachable) do
       liftEffect $ Ref.write now runtime.telemetryHeartbeat
       let fields = Telemetry.metadata (M.remote m) (M.activeRecord m) now env
-      E.attempt (if M.remote m then E.api runtime m "/api/telemetry/heartbeat" "POST" fields else C.json "/api/host/telemetry/heartbeat" "POST" fields) (const $ pure unit)
+      let send = if M.remote m then E.api runtime m "/api/telemetry/heartbeat" "POST" fields else C.json "/api/host/telemetry/heartbeat" "POST" fields
+      E.attempt send (const $ pure unit)

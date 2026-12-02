@@ -12,7 +12,7 @@ private def prepareReview (directory : FilePath) (overrides := Json.mkObj []) : 
       status: "Completed", satisfiedCriteria: ["Record findings"], artifacts: []}}}
   let rules ← IO.ofExcept overrides.getObj?
   IO.FS.writeFile (directory / "provider-decisions.json") ((rules.toList.foldl
-    (fun result entry => result.setObjVal! entry.1 entry.2) script).compress)
+    (fun result entry => result.mergeObj (Json.mkObj [entry])) script).compress)
 
 private def taskFor (host : Host) (owner : String) (turnId : Json) : IO Json :=
   untilSome "review completion" do
@@ -56,7 +56,7 @@ def finishOneScheduledReview : IO Unit := IO.FS.withTempDir fun directory => do
       let due := turns.filter fun turn => (turn.getObjValD "origin").getObjValD "routine" == routineId
       if due.isEmpty then return none
       let #[turn] := due | throw <| IO.userError "The scheduler admitted duplicate work"
-      return some (← IO.ofExcept <| turn.getObjVal? "id")) 150000 500
+      return some (← IO.ofExcept <| turn.getObjVal? "id")) (limit := 300)
     discard <| host.control owner (json% {op: "routine_pause", id: $(routineId)})
     let task ← taskFor host owner turnId
     IO.ofExcept <| fieldsMatch task (json% {taskType: "automated", owner: $(owner), result: "Review complete"})

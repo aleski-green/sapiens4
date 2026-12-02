@@ -1,10 +1,11 @@
 module UpdatePlatform (module UpdatePlatform, module UpdateNative) where
 
 import UpdateNative
+import qualified Clock
 import qualified ObjC as O
 import qualified Data.Text as T
 
-import Control.Concurrent (threadDelay, threadWaitRead)
+import Control.Concurrent (threadWaitRead)
 import Control.Concurrent.Async
 import Control.Exception
 import Control.Monad
@@ -22,7 +23,6 @@ import System.Posix.Process (getProcessID)
 import System.Posix.Types (ProcessID)
 import System.Posix.Signals
 import System.Process
-import System.Timeout
 import UpdateState
 
 showUpdateError :: String -> IO ()
@@ -53,6 +53,9 @@ profileExclusions :: [FilePath]
 profileExclusions = []
 payloadName :: String
 payloadName = "Sapiens-Payload-mac-arm64.dmg"
+versionRuntime :: FilePath -> Version -> FilePath
+versionRuntime root version = versionPath root version </> "Sapiens4.app/Contents/Resources/runtime"
+
 versionExecutable :: FilePath -> Version -> FilePath
 versionExecutable root version = versionPath root version </> "Sapiens4.app/Contents/MacOS/Sapiens4"
 starterDirectory :: IO FilePath
@@ -81,8 +84,8 @@ verifyPublisher installedExecutable payload = do
  verify publisher [] payload
  pure verifyApp
 
-stagePayload :: FilePath -> FilePath -> FilePath -> IO ()
-stagePayload installed payload destination = do
+stagePayload :: Clock.Clock -> FilePath -> FilePath -> FilePath -> IO ()
+stagePayload _ installed payload destination = do
  verifyApp <- verifyPublisher installed payload
  stageVerifiedPayload verifyApp payload destination
 
@@ -121,11 +124,21 @@ launchVersion root version args = do
  active <- if null args then activateVersion executable else pure False
  inherited <- getEnvironment
  unless active $ void $ createProcess (proc executable args)
-  {env=Just (filter ((/= "SAPIENS_UPDATE_ATTEMPT") . fst) inherited),close_fds=True,new_session=True}
+  {env=Just (filter ((/= updateAttemptVariable) . fst) inherited),close_fds=True,new_session=True}
 
-data Candidate = Candidate ProcessHandle ProcessID Handle Handle
-withCandidate :: FilePath -> [String] -> [(String,String)] -> (Candidate -> IO a) -> IO a
-withCandidate executable args overrides = bracket acquire close
+updateAttemptVariable :: String
+updateAttemptVariable = "SAPIENS_UPDATE_ATTEMPT"
+
+candidateExitTimeout :: Clock.Duration
+candidateExitTimeout = Clock.seconds 10
+
+data Candidate = Candidate Clock.Clock ProcessHandle ProcessID Handle Handle
+
+candidateClock :: Candidate -> Clock.Clock
+candidateClock (Candidate clock _ _ _ _) = clock
+
+withCandidate :: Clock.Clock -> FilePath -> [String] -> [(String,String)] -> (Candidate -> IO a) -> IO a
+withCandidate clock executable args overrides = bracket acquire close
  where
  acquire = do
   inherited <- getEnvironment
@@ -136,35 +149,35 @@ withCandidate executable args overrides = bracket acquire close
     (Just input,Just output,Nothing,child) -> do
      mapM_ (\stream -> hSetEncoding stream utf8 >> hSetNewlineMode stream universalNewlineMode) [input,output]
      pid <- getPid child >>= maybe (fail "Candidate process ID unavailable") pure
-     pure (Candidate child pid input output)
+     pure (Candidate clock child pid input output)
     _ -> fail "Candidate process pipes are unavailable"
  abort (input,output,errors,child) =
   (do
    getPid child >>= mapM_ (\pid -> catchJust (guard . isDoesNotExistError) (signalProcessGroup sigKILL pid) (const (pure ())))
    void (waitForProcess child))
   `finally` closeStreams (catMaybes [input,output,errors])
- close (Candidate _ _ input output) = closeStreams [input,output]
+ close (Candidate _ _ _ input output) = closeStreams [input,output]
  closeStreams = mapM_ (\h -> hClose h `catch` \(_::IOException) -> pure ())
 candidateMessage :: Candidate -> IO String
-candidateMessage (Candidate _ _ _ output) = hGetLine output
+candidateMessage (Candidate _ _ _ _ output) = hGetLine output
 candidateAlive :: Candidate -> IO Bool
-candidateAlive (Candidate child _ _ _) = (==Nothing) <$> getProcessExitCode child
+candidateAlive (Candidate _ child _ _ _) = (==Nothing) <$> getProcessExitCode child
 sendCandidate :: Candidate -> String -> IO ()
-sendCandidate (Candidate _ _ input _) message = hPutStrLn input message >> hFlush input
+sendCandidate (Candidate _ _ _ input _) message = hPutStrLn input message >> hFlush input
 candidateOwnership :: Candidate -> Bool -> IO ()
-candidateOwnership (Candidate child pid _ _) commit = unless commit $ do
+candidateOwnership (Candidate clock child pid _ _) commit = unless commit $ do
  let absent action = catchJust (guard . isDoesNotExistError) action (const (pure ()))
      join = do
       void (waitForProcess child)
       let wait = do
            alive <- catchJust (guard . isDoesNotExistError) (signalProcessGroup nullSignal pid >> pure True) (const (pure False))
-           when alive (threadDelay 100000 >> wait)
+           when alive (Clock.nextTick clock >> wait)
       wait
  absent (signalProcessGroup sigTERM pid)
- done <- timeout 10000000 join
+ done <- Clock.within clock candidateExitTimeout join
  when (done == Nothing) $ do
   absent (signalProcessGroup sigKILL pid)
-  joined <- timeout 10000000 join
+  joined <- Clock.within clock candidateExitTimeout join
   when (joined == Nothing) (fail "Candidate process group did not exit")
 
 watchCoordinator :: IO ()

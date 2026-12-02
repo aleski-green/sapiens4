@@ -20,7 +20,6 @@ revision :: Freshness -> Number
 revision (Applied r) = r
 revision (Pending r) = r
 
--- A snapshot covers a notification at the same revision.
 advance :: Freshness -> Freshness -> Freshness
 advance old next = case next of
   Pending r | r > revision old -> next
@@ -30,7 +29,7 @@ advance old next = case next of
 data Connection
   = Stopped
   | Reconnecting
-  | Connected B.Socket (Maybe Freshness)  -- Nothing until the first revision
+  | Connected B.Socket (Maybe Freshness)
 
 type Feed = { generation :: Int, connection :: Connection }
 newtype Updates = Updates { feed :: Ref.Ref Feed, wake :: HS.Listener Unit, events :: HS.Emitter Unit }
@@ -84,6 +83,10 @@ connect (Updates updates) address = do
               Ref.write (s {connection=Connected socket (Just next)}) updates.feed
               HS.notify updates.wake unit
           _ -> pure unit
+        tick = current \s -> case s.connection of
+          Connected _ _ -> HS.notify updates.wake unit
+          _ -> pure unit
+        received = traverse_ \raw -> let value = D.parse raw in maybe (when (D.b "pulse" value) tick) announce (toNumber value)
         retry s ms = do
           Ref.write (s {connection=Reconnecting}) updates.feed
           launchAff_ do
@@ -94,7 +97,7 @@ connect (Updates updates) address = do
           _ -> retry s backoff
     Ref.write {generation:g, connection:Reconnecting} updates.feed
     Exception.catchException (const closed) do
-      socket <- B.openSocket address (pure unit) (traverse_ announce <<< toNumber <<< D.parse) (const closed)
+      socket <- B.openSocket (B.SocketUrl address) (pure unit) received (const closed)
       Ref.modify_ (_ {connection=Connected socket Nothing}) updates.feed
 
 applied :: Updates -> Int -> Number -> Effect Unit

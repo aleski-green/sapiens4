@@ -5,6 +5,8 @@ module Telemetry
  , emit, requestFlush, heartbeatInterval, startupConsentOption, localClientContext, nativeClientContext
  ) where
 
+import Platform (nativeOS)
+import qualified Clock
 import Control.Concurrent.Async
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
@@ -35,16 +37,19 @@ import System.FilePath
 import System.Info (arch)
 import System.IO
 import System.IO.Error (isDoesNotExistError)
-import System.Timeout (timeout)
 import TelemetryModel
 import TelemetryProtocol
 import TelemetryWire
+import Endpoints (Endpoints(..), readEndpoints)
 import Environment
 
-queueLimit, requestTimeoutMicros, consentNoticeMicros :: Int
+queueLimit, requestTimeoutMicros :: Int
 queueLimit = 100
 requestTimeoutMicros = 10 * 1000000
-consentNoticeMicros = 1000000
+
+consentNoticeTimeout, requestTimeout :: Clock.Duration
+consentNoticeTimeout = Clock.seconds 1
+requestTimeout = Clock.seconds 10
 startupConsentOption :: String
 startupConsentOption = "--telemetry-consent"
 
@@ -54,7 +59,8 @@ data Telemetry = Telemetry
  { savedSettings :: MVar Saved, settingsPath :: Maybe FilePath, senderStatus :: TVar SenderStatus
  , consent :: TVar Bool, consentEpoch :: TVar Integer, pendingEvents :: TVar (Seq.Seq EventRecord)
  , flushRequested :: TVar Bool, senderThread :: Maybe (Async ())
- , hostContext :: HostContext, nativeDevice :: TVar DeviceLookup, origin :: Maybe Request, manager :: Manager }
+ , hostContext :: HostContext, nativeDevice :: TVar DeviceLookup, origin :: Maybe Request, manager :: Manager
+ , pulse :: Clock.Clock }
 
 readSaved :: FilePath -> IO Saved
 readSaved path = catchJust (guard . isDoesNotExistError)
@@ -64,12 +70,12 @@ readSaved path = catchJust (guard . isDoesNotExistError)
 writeSaved :: FilePath -> Saved -> IO ()
 writeSaved = TypedFiles.writeValue
 
-openTelemetry :: RuntimeKind -> Maybe Bool -> IO Telemetry
-openTelemetry runtime choice = do
+openTelemetry :: Clock.Clock -> RuntimeKind -> Maybe Bool -> IO Telemetry
+openTelemetry clock runtime choice = do
  loaded <- try $ do
   path <- (</> "telemetry.json") <$> configDirectory
   value <- readSaved path
-  endpoint <- maybe "https://telemetry.sapiens4.ai" id <$> lookupEnv "SAPIENS_TELEMETRY_ORIGIN"
+  endpoint <- lookupEnv "SAPIENS_TELEMETRY_ORIGIN" >>= maybe (telemetryOrigin <$> readEndpoints) pure
   pure (path,value,endpoint)
  let (file,initial,loadedStatus,endpoint) = case loaded of
       Left (e::IOException) -> (Nothing,Saved False Nothing,Disabled (T.pack (displayException e)),Nothing)
@@ -91,7 +97,7 @@ openTelemetry runtime choice = do
  device <- newTVarIO Unchecked
  http <- newManager tlsManagerSettings
  let context = HostContext (T.pack (showVersion version)) nativeOS (T.pack arch) runtime
- let telemetry = Telemetry saved file state active epoch queue flush Nothing context device request http
+ let telemetry = Telemetry saved file state active epoch queue flush Nothing context device request http clock
  mask $ \restore -> do
   restore (forM_ choice (void . saveConsent telemetry))
   task <- asyncWithUnmask (\unmask -> unmask (sender telemetry))
@@ -171,7 +177,7 @@ originPath :: B.ByteString
 originPath = BC.pack "/"
 
 notifyConsentOff :: Telemetry -> IO ()
-notifyConsentOff telemetry = void $ timeout consentNoticeMicros $ do
+notifyConsentOff telemetry = void $ Clock.within (pulse telemetry) consentNoticeTimeout $ do
  (active,epoch) <- atomically $ (,) <$> reporting telemetry <*> readTVar (consentEpoch telemetry)
  when active $ do
   installation <- installationFor telemetry epoch
@@ -250,7 +256,8 @@ nextBatch telemetry = atomically $ do
  active <- reporting telemetry
  queue <- readTVar (pendingEvents telemetry)
  flush <- readTVar (flushRequested telemetry)
- check (active && not (Seq.null queue) && (Seq.length queue>=batchLimit || flush))
+ let due = Seq.length queue>=batchLimit || flush
+ check (active && not (Seq.null queue) && due)
  let (taken,rest) = Seq.splitAt batchLimit queue
  epoch <- readTVar (consentEpoch telemetry)
  writeTVar (pendingEvents telemetry) rest
@@ -267,7 +274,7 @@ post telemetry epoch body = case origin telemetry of
        , requestHeaders=[("Content-Type","application/json")]
        , responseTimeout=responseTimeoutMicro requestTimeoutMicros, redirectCount=0
        , checkResponse = \_ _ -> pure () }
-  let send = timeout requestTimeoutMicros $ (do
+  let send = Clock.within (pulse telemetry) requestTimeout $ (do
        active <- atomically $ permitted telemetry epoch
        if not active then pure Unavailable else withResponse outgoing (manager telemetry) $ \response -> do
         let code = statusCode (responseStatus response)
@@ -310,7 +317,7 @@ sender telemetry = (forever $ do
   lookupEpoch <- readTVarIO (consentEpoch telemetry)
   cached <- readTVarIO (nativeDevice telemetry)
   when (cached==Unchecked) $ do
-   identity <- readNativeDevice
+   identity <- readNativeDevice (pulse telemetry)
    atomically $ permitted telemetry lookupEpoch >>= \active -> when active (writeTVar (nativeDevice telemetry) (Checked identity))
   (epoch,batch) <- nextBatch telemetry
   installation <- installationFor telemetry epoch

@@ -3,6 +3,7 @@
 {-# LANGUAGE CPP #-}
 module DataRoot (module DataRoot, module RuntimePaths) where
 
+import Platform (ClientOS(..), nativeOS)
 import Types (writeJSON)
 import qualified V00_02_03Files as TypedFiles
 import RuntimePaths
@@ -20,7 +21,6 @@ import System.Directory
 import System.FilePath
 import System.FileLock
 import System.IO.Error (ioeGetErrorString, isAlreadyExistsError, isUserError)
-import System.Info (os)
 #ifndef mingw32_HOST_OS
 import qualified System.Posix.Directory as Posix
 #endif
@@ -37,7 +37,10 @@ savedDataDirectory = do
  if not exists then pure Nothing else do
   value <- TypedFiles.readValue path Null
   case value of
-   Object fields | Just (Number 1) <- K.lookup "version" fields, Just (String folder) <- K.lookup "directory" fields, isAbsolute (T.unpack folder) -> Just <$> externalStoragePath (T.unpack folder)
+   Object fields
+    | Just (Number 1) <- K.lookup "version" fields
+    , Just (String folder) <- K.lookup "directory" fields
+    , isAbsolute (T.unpack folder) -> Just <$> externalStoragePath (T.unpack folder)
    _ -> ioError (userError "Saved storage settings are incompatible. Choose your data directory again.")
 
 startupDataDirectory :: Maybe FilePath -> IO (Maybe FilePath)
@@ -57,11 +60,14 @@ startupDataDirectory Nothing = do
      validateDataRoot AttachExisting directory
      pure (Just directory)
 
+hostLock :: FilePath
+hostLock = "host.lock"
+
 populatedDataDirectory :: FilePath -> IO (Maybe FilePath)
 populatedDataDirectory directory = do
  exists <- doesPathExist directory
  names <- if exists then listDirectory directory else pure []
- pure (if null (filter (/="host.lock") names) then Nothing else Just directory)
+ pure (if null (filter (/=hostLock) names) then Nothing else Just directory)
 
 storageChoiceForDirectory :: FilePath -> IO StorageChoice
 storageChoiceForDirectory directory = do
@@ -109,7 +115,7 @@ checkWritableParent path = do
  dir <- doesDirectoryExist path
  if dir then do
   perms <- getPermissions path
-  unless (writable perms && (os=="mingw32" || searchable perms)) $ storageError "The selected data directory is not writable."
+  unless (writable perms && (nativeOS == Windows || searchable perms)) $ storageError "The selected data directory is not writable."
  else do
   let parent = takeDirectory path
   when (path==parent) $ storageError "This data directory is unavailable."
@@ -165,21 +171,44 @@ storageError = ioError . userError
 readDataJSON :: FromJSON a => FilePath -> IO a
 readDataJSON path = TypedFiles.readValue path Null >>= \v -> case fromJSON v of Error e -> storageError e; Success a -> pure a
 
--- Validation is read-only. Versioned conversion runs under host.lock in Migrations.
+knownEntries :: [FilePath]
+knownEntries =
+  [ "corpora.sqlite3", "corpora.sqlite3-wal", "corpora.sqlite3-journal", "corpora.lmdb",
+    "corpora.lmdb.migration.lock", "corpora.lmdb.migrating", "corpora.lmdb.migrating.lock",
+    "corpora.lmdb.migrating-lock", "corpora.lmdb.lock", "corpora.lmdb-lock",
+    "corpora.lmdb.single-migration.lock", "corpora.lmdb.v00.02.01", "corpora.lmdb.v00.02.02",
+    "corpora.lmdb.v00.02.03.staging", "corpora.lmdb.v00.02.03.staging.lock",
+    "corpora.lmdb.v00.02.03.staging-lock", "corpora-identity.json", "corpora-identity.typed", "workspaces",
+    "uploads", "agentpy"
+  ]
+
+initializingEntries :: [FilePath]
+initializingEntries =
+  [ ".sapiens-initializing", "corpora-identity.json", "corpora-identity.typed",
+    "corpora-identity.typed.v00.02.02", "corpora.sqlite3", "corpora.sqlite3-wal", "corpora.sqlite3-journal",
+    "corpora.lmdb", "corpora.lmdb.migration.lock", "corpora.lmdb.migrating", "corpora.lmdb.migrating.lock",
+    "corpora.lmdb.migrating-lock", "corpora.lmdb.lock", "corpora.lmdb-lock",
+    "corpora.lmdb.single-migration.lock", "corpora.lmdb.v00.02.01", "corpora.lmdb.v00.02.02",
+    "corpora.lmdb.v00.02.03.staging", "corpora.lmdb.v00.02.03.staging.lock",
+    "corpora.lmdb.v00.02.03.staging-lock", "agentpy", "workspaces"
+  ]
+
 validateDataRoot :: StorageChoice -> FilePath -> IO ()
 validateDataRoot choice root = do
  exists <- doesDirectoryExist root
  unless exists $ storageError "This data directory is unavailable."
- names <- filter (/="host.lock") <$> listDirectory root
- forM_ ["corpora.sqlite3","corpora.sqlite3-wal","corpora.sqlite3-journal","corpora.lmdb","corpora.lmdb.migration.lock","corpora.lmdb.migrating","corpora.lmdb.migrating.lock","corpora.lmdb.migrating-lock","corpora.lmdb.lock","corpora.lmdb-lock","corpora.lmdb.single-migration.lock","corpora.lmdb.v00.02.01","corpora.lmdb.v00.02.02","corpora.lmdb.v00.02.03.staging","corpora.lmdb.v00.02.03.staging.lock","corpora.lmdb.v00.02.03.staging-lock","corpora-identity.json","corpora-identity.typed","workspaces","uploads","agentpy"] $ \name -> void (containedPath root (root </> name))
- when ("corpora.append4" `elem` names && not (any (`elem` names) ["corpora.lmdb","corpora.sqlite3"])) $ storageError "Unreleased Append4 journal format has no registered migration; originals retained."
+ names <- filter (/=hostLock) <$> listDirectory root
+ forM_ knownEntries $ \name -> void (containedPath root (root </> name))
+ let unreleasedJournal = "corpora.append4" `elem` names && not (any (`elem` names) ["corpora.lmdb","corpora.sqlite3"])
+ when unreleasedJournal $ storageError "Unreleased Append4 journal format has no registered migration; originals retained."
  pending <- doesDirectoryExist (initializingDirectory root)
  when pending $ do
   void (containedPath root (initializingDirectory root))
   contents <- listDirectory (initializingDirectory root)
-  let allowed name = name `elem` [".sapiens-initializing","corpora-identity.json","corpora-identity.typed","corpora-identity.typed.v00.02.02","corpora.sqlite3","corpora.sqlite3-wal","corpora.sqlite3-journal","corpora.lmdb","corpora.lmdb.migration.lock","corpora.lmdb.migrating","corpora.lmdb.migrating.lock","corpora.lmdb.migrating-lock","corpora.lmdb.lock","corpora.lmdb-lock","corpora.lmdb.single-migration.lock","corpora.lmdb.v00.02.01","corpora.lmdb.v00.02.02","corpora.lmdb.v00.02.03.staging","corpora.lmdb.v00.02.03.staging.lock","corpora.lmdb.v00.02.03.staging-lock","agentpy","workspaces"] || any (`isPrefixOf` name) [".writing-",".typed-writing-"]
+  let allowed name = name `elem` initializingEntries || any (`isPrefixOf` name) [".writing-",".typed-writing-"]
   unless (null contents && all allowed names) $ storageError "Unexpected files in an unfinished data directory."
- let creating = null names || pending || choice==CreateCorpora && names==["corpora-identity.json"]
+ let identityOnly = choice==CreateCorpora && names==["corpora-identity.json"]
+     creating = null names || pending || identityOnly
  when (choice==StartNew && not creating) $ storageError "Start fresh requires an empty data directory."
  unless creating $ do
   unless ("corpora-identity.json" `elem` names && any (`elem` names) ["corpora.lmdb","corpora.sqlite3"]) $ storageError "Incomplete Append4 data directory."

@@ -42,6 +42,7 @@ common host
   hs-source-dirs: migrations, corpora, corpora/state, corpora/work, corpora/work/schedule, corpora/host, corpora/telemetry, remote/relay, remote/control, remote/protocol, build, environments/update
   other-modules:
     Clock,
+    Endpoints,
     Command,
     Config,
     Admission,
@@ -49,6 +50,7 @@ common host
     RuntimePaths,
     Telemetry,
     Environment,
+    Platform,
     TelemetryWire,
     TelemetryModel,
     TelemetryProtocol,
@@ -67,11 +69,13 @@ common host
     V00_02_03Files,
     AppStorage,
     NoteTemplate,
+    Html,
     LegacyReceipt,
     UpdateState,
     HostUpdateProtocol,
     Assets,
     BuildUI,
+    BuildIcons,
     Computer,
     Delegation,
     Execution,
@@ -102,6 +106,9 @@ common host
     Service,
     Store,
     Clock,
+    Synchronous,
+    Endpoints,
+    Cancellation,
     Types,
     Voice,
     Workspace,
@@ -148,6 +155,7 @@ executable sapiens-macos
     RuntimePaths,
     Telemetry,
     Environment,
+    Platform,
     TelemetryWire,
     TelemetryModel,
     TelemetryProtocol,
@@ -166,11 +174,15 @@ executable sapiens-macos
     V00_02_03Files,
     AppStorage,
     NoteTemplate,
+    Html,
     LegacyReceipt,
     UpdateState,
     HostUpdateProtocol,
     DesktopStorage,
     Clock,
+    Synchronous,
+    Endpoints,
+    Cancellation,
     Types,
     Application,
     Browser,
@@ -187,9 +199,9 @@ executable sapiens-macos
 
 executable sapiens-macos-starter
   import: runtime, macos-update
-  hs-source-dirs: environments/macos, environments/update
+  hs-source-dirs: environments/macos, environments/update, corpora/state
   main-is: Starter.hs
-  other-modules: UpdateState
+  other-modules: UpdateState, Clock
   if !os(osx)
     buildable: False
 
@@ -206,6 +218,7 @@ common windows-host
     RuntimePaths,
     Telemetry,
     Environment,
+    Platform,
     TelemetryWire,
     TelemetryModel,
     TelemetryProtocol,
@@ -224,9 +237,13 @@ common windows-host
     V00_02_03Files,
     AppStorage,
     NoteTemplate,
+    Html,
     LegacyReceipt,
     DesktopStorage,
     Clock,
+    Synchronous,
+    Endpoints,
+    Cancellation,
     Types,
     Browser,
     Host,
@@ -251,9 +268,9 @@ executable sapiens-windows
 
 executable sapiens-starter
   import: runtime
-  hs-source-dirs: environments/windows, environments/update
+  hs-source-dirs: environments/windows, environments/update, corpora/state
   main-is: Starter.hs
-  other-modules: Installation, UpdateState, UpdatePlatform, UpdateNative
+  other-modules: Installation, UpdateState, UpdatePlatform, UpdateNative, Clock
   if os(windows)
     extra-libraries: user32, advapi32
     ghc-options: -optl-mwindows
@@ -264,4 +281,4 @@ executable sapiens-migration-fixture
   import: runtime
   hs-source-dirs: spec/migrations, migrations, corpora/state, environments/update
   main-is: Main.hs
-  other-modules: Migrations, MigrationPlan, MigrationVersion, V00_01_99, V00_02_00, V00_02_01, V00_02_02, V00_02_02Files, V00_02_03, V00_02_03Files, AppStorage, NoteTemplate, RuntimePaths, UpdateState
+  other-modules: Migrations, MigrationPlan, MigrationVersion, V00_01_99, V00_02_00, V00_02_01, V00_02_02, V00_02_02Files, V00_02_03, V00_02_03Files, AppStorage, NoteTemplate, Html, RuntimePaths, UpdateState, Clock, Endpoints, Platform

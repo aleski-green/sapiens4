@@ -7,7 +7,6 @@ import Control.Monad
 import Data.Aeson hiding (pairs)
 import qualified Data.Map.Strict as Map
 import Data.Char
-import Data.IORef
 import System.Random (randomRIO)
 import Data.Maybe
 import Data.Text (Text)
@@ -15,9 +14,9 @@ import qualified Data.Text as T
 import System.Directory
 import System.Environment
 import System.FilePath
-import System.Info
 import Types
-import Environment (EnvironmentRecord(..), deviceKey, nativeOS, readNativeDevice, sameDevice)
+import Environment (EnvironmentRecord(..), deviceKey, readNativeDevice, sameDevice)
+import Platform (ClientOS(..), nativeOS)
 import TelemetryWire (osName)
 import qualified Store as DB
 import Memo
@@ -74,7 +73,8 @@ assignManager s a parent = do
 ensureAgent :: Service -> Value -> IO ()
 ensureAgent s row = do
  let a=at row "id"; work=workspaceRoot s a
- require (not (T.null a) && T.all (\c -> isAscii c && (isAlphaNum c || c `elem` ("_-"::String))) a) 500 "Invalid saved Sapi identity"
+ let allowed c = isAscii c && (isAlphaNum c || c `elem` ("_-"::String))
+ require (not (T.null a) && T.all allowed a) 500 "Invalid saved Sapi identity"
  createDirectoryIfMissing True work
  ensureMemo work (at row "name") (at row "role") `catch` (\(_::APIError) -> pure ())
  seedMemoBookmark s a
@@ -93,11 +93,12 @@ setManifests s row = do
  config <- corporaSettings s
  writeText (root </> "corpora-scope.md") (corporaScope config)
 blindly :: Service -> IO FilePath
-blindly s = fromMaybe (repositoryRoot s </> if os == "mingw32" then "submodules/blindly4/.build/windows/blindly4.exe" else "submodules/blindly4/.build/release/blindly4") <$> lookupEnv "SAPIENS_BLINDLY_BINARY"
+blindly s = fromMaybe (repositoryRoot s </> built) <$> lookupEnv "SAPIENS_BLINDLY_BINARY"
+ where built = if nativeOS == Windows then "submodules/blindly4/.build/windows/blindly4.exe" else "submodules/blindly4/.build/release/blindly4"
 shellQuote :: FilePath -> Text
-shellQuote p = "'" <> T.replace "'" (if os == "mingw32" then "''" else "'\"'\"'") (T.pack p) <> "'"
+shellQuote p = "'" <> T.replace "'" (if nativeOS == Windows then "''" else "'\"'\"'") (T.pack p) <> "'"
 shellCommand :: FilePath -> Text
-shellCommand p = (if os == "mingw32" then "& " else "") <> shellQuote p
+shellCommand p = (if nativeOS == Windows then "& " else "") <> shellQuote p
 randomAvatar :: [Text] -> IO (Text,Text)
 randomAvatar used = do
  let faces=[l<>m<>r | (l,r)<-[("◕","◕"),("◠","◠"),("•","•"),("⌐■","■"),("≧","≦"),("◉","◉"),("^","^"),("¬","¬")],m<-["‿","ᴗ","ω","▽","ᵕ","﹏","o","∇"]]
@@ -133,10 +134,11 @@ createAgent s d = do
      selectedColor = fromMaybe randomColor color
  time <- now
  let row = toJSON (AgentProfile (AgentId a) name role selectedColor selected time)
- -- Reserve the fresh ID and persist its history before publishing it to readers.
  createDirectoryIfMissing True (serviceRoot s </> "agentpy/agents")
  createDirectory (agentRoot s a)
- saveValue s ("states/"<>a) (obj [("schema_version",num 3),("agid",str a),("revision",num 1),("turns",arr []),("chat",arr []),("events",arr []),("event_sequence",num 0),("last_output",Null),("initial_manager",parent)])
+ saveValue s ("states/"<>a) (obj
+  [ ("schema_version",num 3),("agid",str a),("revision",num 1),("turns",arr []),("chat",arr []),("events",arr [])
+  , ("event_sequence",num 0),("last_output",Null),("initial_manager",parent) ])
  DB.addAgent s row
  assignManager s a parent
  ensureAgent s row
@@ -229,7 +231,7 @@ environmentKey :: Text
 environmentKey = "local/environment"
 ensureEnvironment :: Service -> IO ()
 ensureEnvironment s = do
- machineKey <- fmap deviceKey <$> readNativeDevice
+ machineKey <- fmap deviceKey <$> readNativeDevice (serviceClock s)
  stored <- loadValue s environmentKey Nothing
  unless (maybe True (sameDevice machineKey) stored) $
   saveValue s environmentKey (Nothing :: Maybe EnvironmentRecord)
@@ -265,19 +267,25 @@ instance FromJSON ModelSettingsDraft where
    unless (revision >= 0 && Map.size overrides <= 1000) $ fail "Invalid model settings revision or override count"
    pure (ModelSettingsDraft revision defaults overrides)) value
 instance ToJSON ModelSettingsDraft where
- toJSON draft = obj [("revision",num (modelSettingsRevision draft)),("defaults",toJSON (modelSettingsDefault draft)),("overrides",toJSON (modelSettingsOverrides draft))]
+ toJSON draft = obj
+  [ ("revision",num (modelSettingsRevision draft)),("defaults",toJSON (modelSettingsDefault draft))
+  , ("overrides",toJSON (modelSettingsOverrides draft)) ]
 
 activeModelSettings :: Service -> IO (Maybe ModelSettingsDraft)
 activeModelSettings s = loadValue s "model-settings" Nothing
 
 readModelSettings :: Service -> IO ModelSettingsDraft
-readModelSettings s = activeModelSettings s >>= maybe ((\configured -> ModelSettingsDraft 0 (providersDefault configured) Map.empty) <$> readProviders (repositoryRoot s)) pure
+readModelSettings s = activeModelSettings s >>= maybe configuredDefault pure
+ where configuredDefault = (\configured -> ModelSettingsDraft 0 (providersDefault configured) Map.empty) <$> readProviders (repositoryRoot s)
 
 data ProviderModel = ProviderModel { modelName :: Text, modelLabel :: Text, modelEfforts :: [Text], modelDefaultEffort :: Text, modelIsDefault :: Bool }
 instance FromJSON ProviderModel where
- parseJSON = withObject "Provider model" $ \o -> ProviderModel <$> o .: "model" <*> o .: "displayName" <*> o .: "efforts" <*> o .: "defaultReasoningEffort" <*> o .: "isDefault"
+ parseJSON = withObject "Provider model" $ \o -> ProviderModel <$> o .: "model" <*> o .: "displayName"
+  <*> o .: "efforts" <*> o .: "defaultReasoningEffort" <*> o .: "isDefault"
 instance ToJSON ProviderModel where
- toJSON m = obj [("model",str (modelName m)),("displayName",str (modelLabel m)),("efforts",toJSON (modelEfforts m)),("defaultReasoningEffort",str (modelDefaultEffort m)),("isDefault",Bool (modelIsDefault m))]
+ toJSON m = obj
+  [ ("model",str (modelName m)),("displayName",str (modelLabel m)),("efforts",toJSON (modelEfforts m))
+  , ("defaultReasoningEffort",str (modelDefaultEffort m)),("isDefault",Bool (modelIsDefault m)) ]
 
 data EventFormat = CodexJson | ClaudeStream | AgyStream
 instance FromJSON EventFormat where
@@ -289,7 +297,8 @@ instance FromJSON EventFormat where
 
 data Provider = Provider
  { providerId :: ProviderId, providerLabel :: Text, providerCommand :: FilePath, providerPaths :: [FilePath], providerLogin :: Text
- , providerStatus :: [String], providerRun :: [Text], providerEffort :: [Text], providerEvents :: EventFormat, providerRecommended :: ModelSelection, providerModels :: [ProviderModel] }
+ , providerStatus :: [String], providerRun :: [Text], providerEffort :: [Text], providerEvents :: EventFormat
+ , providerRecommended :: ModelSelection, providerModels :: [ProviderModel] }
 instance FromJSON Provider where
  parseJSON = withObject "Provider" $ \o -> Provider <$> (ProviderId <$> o .: "id") <*> o .: "name" <*> o .: "binary" <*> o .: "paths" <*> o .: "login"
   <*> o .: "status" <*> o .: "run" <*> o .: "effort" <*> o .: "events" <*> o .: "recommended" <*> o .: "models"

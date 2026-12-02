@@ -2,6 +2,7 @@ module Sapiens.Telemetry where
 
 import Prelude
 import Data.Argonaut.Core (Json)
+import Data.Maybe (Maybe(..), maybe)
 import Effect (Effect)
 import Sapiens.Data as D
 import Sapiens.Environment (Environment, clientDetails)
@@ -17,17 +18,24 @@ statusPollMillis :: Number
 statusPollMillis = 60000.0
 
 heartbeatDue :: Boolean -> Boolean -> Number -> Number -> Number -> Environment -> Boolean
-heartbeatDue hostConsent sourceConsent interval previous now env = hostConsent && sourceConsent && not env.hidden && interval > 0.0 && (previous == 0.0 || now-previous >= interval)
+heartbeatDue hostConsent sourceConsent interval previous now env = consented && visible && elapsed
+  where
+  consented = hostConsent && sourceConsent
+  visible = not env.hidden && interval > 0.0
+  elapsed = previous == 0.0 || now-previous >= interval
 
 deviceConsent :: Boolean -> Environment -> Effect Boolean
-deviceConsent browserConsent env = if env.native then pure true else map (\saved -> browserConsent && saved == "true") (B.storageRead browserConsentKey)
+deviceConsent browserConsent env = if env.native then pure true else map (\saved -> browserConsent && consentGiven saved) (B.storageRead browserConsentKey)
+
+consentGiven :: Maybe String -> Boolean
+consentGiven saved = saved == Just (show true)
 
 requestMetadata :: Environment -> Json
 requestMetadata env =
   let info = clientDetails env
   in D.json
     { client_kind:if env.native then "native" else if env.installed then "installed_webapp" else "browser"
-    , client_device_family:info.family,client_os:S.toLower info.os }
+    , client_device_family:info.family,client_os:maybe "unknown" S.toLower info.os }
 
 metadata :: Boolean -> X.Corpora -> Number -> Environment -> Json
 metadata remote corpora now env = D.merge (requestMetadata env) $ D.json

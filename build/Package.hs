@@ -78,16 +78,24 @@ macho path = do
  link <- pathIsSymbolicLink path
  if not present || link then pure False else withBinaryFile path ReadMode $ \handle -> do
   magic <- B.hGet handle 4
-  pure $ magic `elem` map B.pack [[254,237,250,206],[206,250,237,254],[254,237,250,207],[207,250,237,254],[202,254,186,190],[190,186,254,202],[202,254,186,191],[191,186,254,202]]
+  pure $ magic `elem` map B.pack
+   [[254,237,250,206],[206,250,237,254],[254,237,250,207],[207,250,237,254]
+   ,[202,254,186,190],[190,186,254,202],[202,254,186,191],[191,186,254,202]]
 
 binaries :: FilePath -> IO [FilePath]
 binaries root = files root >>= filterM macho
 
+macOSPlatform, applicationsLink :: String
+macOSPlatform = "1"
+applicationsLink = "/Applications"
+
 dependencies :: FilePath -> IO [String]
 dependencies binary = map (T.unpack . fst . T.breakOn " (" . T.strip . T.pack) . drop 1 . lines <$> capture "otool" ["-L",binary]
 
-loadFields :: String -> String -> String -> [String]
-loadFields command name input = go "" (map (T.strip . T.pack) $ lines input)
+data LoadField = LoadField String String
+
+loadFields :: LoadField -> String -> [String]
+loadFields (LoadField command name) input = go "" (map (T.strip . T.pack) $ lines input)
  where
  go _ [] = []
  go current (line:rest)
@@ -96,7 +104,9 @@ loadFields command name input = go "" (map (T.strip . T.pack) $ lines input)
   | otherwise = go current rest
 
 expand :: FilePath -> FilePath -> String -> FilePath
-expand app binary = T.unpack . T.replace "@executable_path" (T.pack $ app</>"Contents/MacOS") . T.replace "@loader_path" (T.pack $ takeDirectory binary) . T.pack
+expand app binary =
+ T.unpack . T.replace "@executable_path" (T.pack $ app</>"Contents/MacOS")
+  . T.replace "@loader_path" (T.pack $ takeDirectory binary) . T.pack
 
 systemDependency :: FilePath -> Bool
 systemDependency path = any (`isPrefixOf` path) ["/usr/lib/","/System/Library/"]
@@ -125,12 +135,14 @@ relocate input = do
    commands <- capture "otool" ["-l",source]
    edges <- dependencies source
    (nextOrigins,added) <- foldM (\(known,queued) dependency ->
-    if systemDependency dependency || dependency `elem` loadFields "LC_ID_DYLIB" "name" commands then pure (known,queued) else do
+    if systemDependency dependency || dependency `elem` loadFields (LoadField "LC_ID_DYLIB" "name") commands then pure (known,queued) else do
      let candidates=case strip "@rpath/" dependency of
-          Just suffix -> [expand app source path</>suffix | path<-loadFields "LC_RPATH" "path" commands]
+          Just suffix -> [expand app source path</>suffix | path<-loadFields (LoadField "LC_RPATH" "path") commands]
           Nothing -> [expand app source dependency]
      resolved <- firstFile candidates >>= maybe (fail $ "Unresolved non-system dependency "++dependency++" in "++source) canonicalizePath
-     if source==binary && inside app resolved && any (`isPrefixOf` dependency) ["@rpath/","@loader_path/","@executable_path/"] then pure (known,queued) else do
+     let relative = any (`isPrefixOf` dependency) ["@rpath/","@loader_path/","@executable_path/"]
+         selfReference = source==binary && inside app resolved && relative
+     if selfReference then pure (known,queued) else do
       let internal=inside app resolved
           target=if internal then resolved else frameworks</>takeFileName resolved
       present <- exists target
@@ -152,8 +164,8 @@ audit input = do
   architectures <- words <$> capture "lipo" ["-archs",binary]
   unless (architectures==["arm64"]) $ fail ("Expected arm64-only payload: "++binary)
   commands <- capture "otool" ["-l",binary]
-  unless (all (=="1") $ loadFields "LC_BUILD_VERSION" "platform" commands) $ fail ("Non-macOS Mach-O platform: "++binary)
-  let minimums=loadFields "LC_BUILD_VERSION" "minos" commands++loadFields "LC_VERSION_MIN_MACOSX" "version" commands
+  unless (all (==macOSPlatform) $ loadFields (LoadField "LC_BUILD_VERSION" "platform") commands) $ fail ("Non-macOS Mach-O platform: "++binary)
+  let minimums=loadFields (LoadField "LC_BUILD_VERSION" "minos") commands++loadFields (LoadField "LC_VERSION_MIN_MACOSX" "version") commands
       parse value = case traverse readNumber (splitVersion value) of
        Just parts -> pure (take 3 (parts++repeat 0))
        Nothing -> fail ("Invalid macOS version: "++value)
@@ -161,7 +173,7 @@ audit input = do
   when (null minimums) $ fail ("No macOS minimum: "++binary)
   forM_ minimums $ \value -> parse value >>= \minimum -> when (minimum>[13,0,0]) (fail (binary++" requires macOS "++value))
   edges <- dependencies binary
-  let identities=loadFields "LC_ID_DYLIB" "name" commands;rpaths=loadFields "LC_RPATH" "path" commands
+  let identities=loadFields (LoadField "LC_ID_DYLIB" "name") commands;rpaths=loadFields (LoadField "LC_RPATH" "path") commands
   forM_ edges $ \dependency -> unless (dependency `elem` identities || systemDependency dependency) $ do
    let candidates=case T.stripPrefix "@rpath/" (T.pack dependency) of
         Just suffix -> [expand app binary path</>T.unpack suffix | path<-rpaths]
@@ -201,7 +213,7 @@ diskImage app temporary plan = do
  createDirectory mount
  bracket_ (run "hdiutil" ["attach","-readonly","-nobrowse","-mountpoint",mount,image]) (run "hdiutil" ["detach",mount]) $ do
   target<-getSymbolicLinkTarget (mount</>"Applications")
-  unless (target=="/Applications") $ fail "DMG Applications link is incorrect"
+  unless (target==applicationsLink) $ fail "DMG Applications link is incorrect"
   let installed=temporary</>"installed copy"</>takeFileName app
   run "ditto" [mount</>takeFileName app,installed]
   run "codesign" ["--verify","--deep","--strict",installed]
@@ -226,15 +238,21 @@ stage root destination = do
   prompts <- files (root</>"corpora/prompts")
   let suffix=if os=="mingw32" then ".exe" else ""
       blindly=if os=="mingw32" then "windows/blindly4.exe" else "release/blindly4"
-      payload=nub (map assetFile allAssets++["app/shell/AI-LOGOS-LICENSE.txt","corpora/providers.json","app/shell/bootstrap.html",".build/web/setup.js",".build/web/preferences.js",".build/bin/sapiens4"++suffix,"submodules/blindly4/.build/"++blindly]++map (makeRelative root) (notices++prompts))
+      payload=nub (map assetFile allAssets++packaged++map (makeRelative root) (notices++prompts))
+      packaged=
+       ["app/shell/AI-LOGOS-LICENSE.txt","corpora/providers.json","corpora/endpoints.json","app/shell/bootstrap.html"
+       ,".build/web/setup.js",".build/web/preferences.js",".build/bin/sapiens4"++suffix,"submodules/blindly4/.build/"++blindly]
   forM_ payload $ \path -> copy (root</>path) (destination</>path)
-  when (os=="mingw32") $ forM_ ["AppIcon.ico","AppIconDark.ico"] $ \icon -> copy (root</>"environments/windows"</>icon) (destination</>"environments/windows"</>icon)
+  when (os=="mingw32") $ forM_ ["AppIcon.ico","AppIconDark.ico"] $ \icon ->
+   copy (root</>"environments/windows"</>icon) (destination</>"environments/windows"</>icon)
   writeFile (destination</>"package-manifest.json") "{\"channel\":\"stable\",\"appId\":\"com.sapiens4.desktop\"}\n"
 
 packageMac :: FilePath -> String -> FilePath -> Bool -> IO ()
 #ifdef darwin_HOST_OS
 packageMac root version outputInput public = do
- unless (os=="darwin" && arch=="aarch64") $ fail "macOS ARM64 build host required"
+ case (os,arch) of
+  ("darwin","aarch64") -> pure ()
+  _ -> fail "macOS ARM64 build host required"
  unless (length (splitVersion version)==3 && all (\v -> not (null v) && all isDigit v) (splitVersion version)) $ fail "Version must be MAJOR.MINOR.PATCH"
  identity <- if public then mfilter (not . null) <$> lookupEnv "SAPIENS_MAC_SIGN_IDENTITY" else pure Nothing
  profile <- if public then mfilter (not . null) <$> lookupEnv "SAPIENS_MAC_NOTARY_PROFILE" else pure Nothing
@@ -245,7 +263,10 @@ packageMac root version outputInput public = do
  when (inside output root) $ fail "Output must not contain the source checkout"
  createDirectoryIfMissing True (takeDirectory output)
  withTemporary (takeDirectory output) $ \temporary -> do
-  let product=temporary</>"product";app=temporary</>"Sapiens4.app";resources=app</>"Contents/Resources";macos=app</>"Contents/MacOS"
+  let product=temporary</>"product"
+      app=temporary</>"Sapiens4.app"
+      resources=app</>"Contents/Resources"
+      macos=app</>"Contents/MacOS"
   createDirectory product
   createDirectoryIfMissing True resources
   createDirectory macos
@@ -255,9 +276,24 @@ packageMac root version outputInput public = do
   createDirectory iconset
   run (root</>".build/bin/sapiens-macos") ["--icon",iconset,root</>"app/shell/favicon.svg"]
   run "iconutil" ["-c","icns",iconset,"-o",resources</>"AppIcon.icns"]
-  writeFile (app</>"Contents/Info.plist") $ "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict>"++
-   concat ["<key>"++key++"</key><string>"++value++"</string>" | (key,value)<-[("CFBundleIdentifier","com.sapiens4.desktop"),("CFBundleName","Sapiens4"),("CFBundleDisplayName","Sapiens4"),("CFBundleExecutable","Sapiens4"),("CFBundlePackageType","APPL"),("CFBundleVersion",version),("CFBundleShortVersionString",version),("CFBundleIconFile","AppIcon"),("LSMinimumSystemVersion","13.0"),("NSMicrophoneUsageDescription","Sapiens4 uses the microphone to record voice messages.")]]++
-   "<key>NSHighResolutionCapable</key><true/><key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/><key>NSAllowsArbitraryLoadsInWebContent</key><true/></dict></dict></plist>"
+  let plistEntries =
+       [ ("CFBundleIdentifier","com.sapiens4.desktop")
+       , ("CFBundleName","Sapiens4")
+       , ("CFBundleDisplayName","Sapiens4")
+       , ("CFBundleExecutable","Sapiens4")
+       , ("CFBundlePackageType","APPL")
+       , ("CFBundleVersion",version)
+       , ("CFBundleShortVersionString",version)
+       , ("CFBundleIconFile","AppIcon")
+       , ("LSMinimumSystemVersion","13.0")
+       , ("NSMicrophoneUsageDescription","Sapiens4 uses the microphone to record voice messages.") ]
+  writeFile (app</>"Contents/Info.plist") $ "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"++
+   "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"++
+   "<plist version=\"1.0\"><dict>"++
+   concat ["<key>"++key++"</key><string>"++value++"</string>" | (key,value)<-plistEntries]++
+   "<key>NSHighResolutionCapable</key><true/><key>NSAppTransportSecurity</key><dict>"++
+   "<key>NSAllowsLocalNetworking</key><true/><key>NSAllowsArbitraryLoadsInWebContent</key><true/>"++
+   "</dict></dict></plist>"
   run "plutil" ["-lint",app</>"Contents/Info.plist"]
   relocate app
   audit app

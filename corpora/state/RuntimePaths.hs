@@ -1,6 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 module RuntimePaths (configDirectory, defaultDataDirectory, externalStoragePath, containedPath) where
 
+import Platform (ClientOS(..), nativeOS)
 import qualified V00_02_03Files as TypedFiles
 import Data.Aeson
 import Control.Monad
@@ -55,12 +56,13 @@ externalStoragePath path = do
  executable <- getExecutablePath >>= canonicalizePath
  installed <- installationOf executable
  let bin = takeDirectory executable
-     bundle = find ((==".app") . map toLower . takeExtension) (ancestors bin)
+     bundle = find (isExtensionOf "app" . map toLower) (ancestors bin)
      runtime = takeDirectory (takeDirectory bin)
  launcher <- doesDirectoryExist (bin </> "runtime")
- let backend = takeFileName runtime == "runtime" && takeFileName (takeDirectory bin) == ".build"
-     packages = catMaybes [bundle] ++ [bin | os=="mingw32" && launcher] ++ [takeDirectory runtime | os=="mingw32" && backend]
- let foldCase = if os `elem` ["mingw32","darwin"] then map toLower else id
+ let named expected path = takeFileName path == expected
+     backend = named "runtime" runtime && named ".build" (takeDirectory bin)
+     packages = catMaybes [bundle] ++ [bin | nativeOS == Windows && launcher] ++ [takeDirectory runtime | nativeOS == Windows && backend]
+ let foldCase = if nativeOS `elem` [Windows,MacOS] then map toLower else id
      inside package = any (equalFilePath (foldCase package) . foldCase) (ancestors full)
      overlaps (root,_) = containsPath root full || containsPath full root
  insideInstallation <- or <$> forM (ancestors full) (\parent -> do
@@ -95,7 +97,7 @@ profileRoot = do
 configDirectory :: IO FilePath
 configDirectory = do
  supplied <- lookupEnv "SAPIENS_CONFIG_DIR"
- when (supplied==Just "") $ fail "SAPIENS_CONFIG_DIR must not be empty"
+ forM_ supplied $ \value -> when (null value) $ fail "SAPIENS_CONFIG_DIR must not be empty"
  directory <- maybe ((</> "config") <$> profileRoot) makeAbsolute supplied >>= externalStoragePath
  owner <- readBinding (directory </> configOwnerName) :: IO (Maybe FilePath)
  forM_ owner $ \_ -> do
@@ -107,5 +109,5 @@ configDirectory = do
 defaultDataDirectory :: IO FilePath
 defaultDataDirectory = do
  supplied <- lookupEnv "SAPIENS_DATA_DIR"
- when (supplied==Just "") $ fail "SAPIENS_DATA_DIR must not be empty"
+ forM_ supplied $ \value -> when (null value) $ fail "SAPIENS_DATA_DIR must not be empty"
  maybe ((</> "data") <$> profileRoot) makeAbsolute supplied >>= externalStoragePath

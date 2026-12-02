@@ -40,7 +40,11 @@ saveAttachment, updateAttachment :: Service -> Value -> IO ()
 saveAttachment s v = saveValue s ("attachments/"<>at v "agent"<>"/"<>at v "id") v
 updateAttachment s v = saveAttachment s v >> notifyChange s
 pendingVoices :: Service -> IO [Value]
-pendingVoices s = take 1 . filter (\v -> at v "kind"=="voice" && at v "transcript_status"=="pending" && not (boolean (get v "cancelled"))) . map snd <$> A.recordsAt 2 (serviceStore s) "attachments/"
+pendingVoices s = take 1 . filter pendingVoice . map snd <$> A.recordsAt 2 (serviceStore s) "attachments/"
+ where
+ pendingVoice v = case (at v "kind" :: Text, at v "transcript_status" :: Text) of
+  ("voice","pending") -> not (boolean (get v "cancelled"))
+  _ -> False
 message :: Service -> Text -> Text -> [Value] -> IO ()
 message s i t as = saveValue s ("messages/"<>i) (obj [("input",str t),("attachments",arr as)])
 record :: Service -> [Text] -> Text -> Text -> Value -> Text -> Maybe Text -> IO ()
@@ -52,7 +56,9 @@ record s owners entity event details suppliedActor suppliedAgency = do
  forM_ (nub (owners ++ [actor | "sapi_" `T.isPrefixOf` actor])) $ \owner -> do
   rows <- loadValue s ("events/"<>owner) []
   let next=1+maximum (0:map (int . (`get` "id")) rows)
-      value=obj [("id",num next),("timestamp",str time),("actor",str actor),("entity",str entity),("event",str event),("agency",toJSON agency),("details",details)]
+      value=obj
+       [ ("id",num next),("timestamp",str time),("actor",str actor),("entity",str entity),("event",str event)
+       , ("agency",toJSON agency),("details",details) ]
   saveValue s ("events/"<>owner) (take 100 (value:rows))
  notifyChange s
 events :: Service -> IO Value
@@ -70,7 +76,6 @@ projectTurn owner state turn = TurnProjection status origin owners actor output
  actor=if status==Queued then if has origin "routine" then "system" else text (get origin "author" `fallback` str "admin") else owner
  output=listToMaybe [get m "content" | m<-items (stateJSON state) "chat",get m "turn"==toJSON (turnId turn),at m "role"=="agent"]
 
--- Persist completed turn summaries once; the active state is the working set.
 project :: Service -> Text -> IO ()
 project s a = do
  state <- agentState s a
@@ -79,10 +84,12 @@ project s a = do
       status=wireName (projectionStatus p)
   old <- loadValue s ("turns/"<>i) empty
   when (get old "status" /= str status) $
-   record s (projectionOwners p) i ("call."<>status) (obj [("previous",get old "status"),("origin",projectionOrigin p),("error",get turn "error"),("warning",get turn "warning")]) (projectionActor p) (Just (at turn "agency_kind"))
-  audit <- readArchive s a ("runs/"<>i)
+   let change = obj [("previous",get old "status"),("origin",projectionOrigin p),("error",get turn "error"),("warning",get turn "warning")]
+   in record s (projectionOwners p) i ("call."<>status) change (projectionActor p) (Just (at turn "agency_kind"))
+  audit <- readArchive s (ArchiveKey a ("runs/"<>i))
   let output=fromMaybe (get audit "output" `fallback` get old "output") (projectionOutput p)
-  saveValue s ("turns/"<>i) (merge turn (obj [("agent",str a),("status",str status),("output",output),("error",get turn "error" `fallback` get turn "warning")]))
+  let problem = get turn "error" `fallback` get turn "warning"
+  saveValue s ("turns/"<>i) (merge turn (obj [("agent",str a),("status",str status),("output",output),("error",problem)]))
 turns :: Service -> IO [Value]
 turns s = do
  rows <- sortOn (\v -> (at v "created",at v "id")) . map snd <$> A.values (serviceStore s) "turns/"
@@ -104,15 +111,12 @@ pulseCall s tick a kind slot groups = do
  record s (a:groups) a "pulse.dispatched" v "system" (Just kind)
 recentPulses :: Service -> IO [Value]
 recentPulses s = take 500 . reverse . sortOn (`at` "timestamp") <$> values s PulseCalls
--- A sent attachment is marked "sent" and leaves the composer drafts on the host itself,
--- so a device that is a few seconds behind can never put it back.
 forgetDrafts :: Service -> Text -> [Value] -> IO ()
 forgetDrafts _ _ [] = pure ()
 forgetDrafts s owner rows = do
  forM_ rows $ \row -> updateAttachment s (put "sent" (Bool True) row)
  dropDrafts s owner rows
 
--- | Take these attachments out of the owner's composer drafts (sent or cancelled ones).
 dropDrafts :: Service -> Text -> [Value] -> IO ()
 dropDrafts _ _ [] = pure ()
 dropDrafts s owner rows = do
