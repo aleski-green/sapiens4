@@ -1,10 +1,9 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# OPTIONS_GHC -Werror=incomplete-patterns #-}
--- Pure domain data and codecs shared by the host and native shells.
 module Domain
  ( Wire(..), AgentId(..), TaskId(..), RunId(..), parseWire, TurnStatus(..), Flow(..)
- , ExecutionMode(..), ExecutionSettings(..), CorporaStatus(..), CorporaConfig(..), Frequency(..)
+ , CorporaStatus(..), CorporaConfig(..), Frequency(..), maxTextLength
  , periodMillis, Pulse(..), pulseIdentity, TaskState(..), GroupAccess(..), BrowserAction(..)
  , BrowserCommand(..), BrowserTransition(..), browserTransition, TurnAction(..), Turn(..)
  , turnField, withTurnFields, batchLeader, retryTurn, TurnControlError(..), validateTurnAction
@@ -38,7 +37,6 @@ newtype AgentId = AgentId { agentIdText :: Text } deriving (Eq, Ord, Show, FromJ
 newtype TaskId = TaskId { taskIdText :: Text } deriving (Eq, Ord, Show, FromJSON, ToJSON)
 newtype RunId = RunId { runIdText :: Text } deriving (Eq, Ord, Show, FromJSON, ToJSON)
 
--- Wire spellings live at the codec boundary; domain code matches constructors.
 class (Eq a, Enum a, Bounded a) => Wire a where
  wireName :: a -> Text
 parseWire :: Wire a => Value -> Parser a
@@ -63,15 +61,6 @@ data Flow = Chat | Computer deriving (Eq, Ord, Show, Enum, Bounded)
 instance Wire Flow where wireName flow = case flow of Chat -> "chat"; Computer -> "computer"
 instance FromJSON Flow where parseJSON = parseWire
 instance ToJSON Flow where toJSON = String . wireName
-data ExecutionMode = Normal | Deep deriving (Eq, Ord, Show, Enum, Bounded)
-instance Wire ExecutionMode where wireName mode = case mode of Normal -> "normal"; Deep -> "deep"
-instance FromJSON ExecutionMode where parseJSON = parseWire
-instance ToJSON ExecutionMode where toJSON = String . wireName
-newtype ExecutionSettings = ExecutionSettings { executionMode :: ExecutionMode } deriving (Eq, Show)
-instance FromJSON ExecutionSettings where
- parseJSON = withObject "Execution settings" $ \o -> ExecutionSettings <$> o .:? "mode" .!= Normal
-instance ToJSON ExecutionSettings where
- toJSON settings = object ["mode" .= executionMode settings, "timeout_seconds" .= (1800 :: Int)]
 data CorporaStatus = Active | Paused | Archived deriving (Eq, Ord, Show, Enum, Bounded)
 instance Wire CorporaStatus where wireName status = case status of Active -> "active"; Paused -> "paused"; Archived -> "archived"
 instance FromJSON CorporaStatus where parseJSON = parseWire
@@ -84,12 +73,12 @@ instance FromJSON CorporaConfig where
  parseJSON = withObject "Corpora settings" $ \o -> CorporaConfig <$> o .:? "name" <*> o .: "device" <*> o .: "scope" <*> o .: "status" <*> o .: "revision" <*> o .:? "operations" .!= M.empty
 instance ToJSON CorporaConfig where
  toJSON config = object ["name" .= corporaName config, "device" .= corporaDevice config, "scope" .= corporaScope config, "status" .= corporaStatus config, "revision" .= corporaRevision config, "operations" .= corporaOperations config]
-data Frequency = Bpm120 | Bpm60 | Bph60 deriving (Eq, Ord, Show, Enum, Bounded)
-instance Wire Frequency where wireName frequency = case frequency of Bpm120 -> "bpm120"; Bpm60 -> "bpm60"; Bph60 -> "bph60"
+data Frequency = Bpm120 deriving (Eq, Ord, Show, Enum, Bounded)
+instance Wire Frequency where wireName frequency = case frequency of Bpm120 -> "bpm120"
 instance FromJSON Frequency where parseJSON = parseWire
 instance ToJSON Frequency where toJSON = String . wireName
 periodMillis :: Frequency -> Int
-periodMillis frequency = case frequency of Bpm120 -> 500; Bpm60 -> 1000; Bph60 -> 60000
+periodMillis frequency = case frequency of Bpm120 -> 500
 data Pulse = Pulse { pulseName :: Text, pulseFrequency :: Frequency, pulseNumber :: Int } deriving (Eq, Show)
 pulseIdentity :: Pulse -> Text
 pulseIdentity pulse = pulseName pulse <> ":" <> wireName (pulseFrequency pulse) <> ":" <> T.pack (show (pulseNumber pulse))
@@ -126,8 +115,6 @@ activeStatus status = status `elem` [Queued, Running, OutputPending]
 retryableStatus status = status `elem` [Failed, Interrupted]
 completedStatus status = status `elem` [Done, Warning]
 
--- Extra fields are retained for storage compatibility, but lifecycle fields have
--- one authoritative typed representation (they are removed from the extras).
 data Turn = Turn { turnId :: RunId, turnFlow :: Flow, turnInput :: Text, turnStatus :: TurnStatus, turnAttempt :: Maybe Int, turnBatchId :: Maybe RunId, turnFields :: Object } deriving (Eq, Show)
 instance FromJSON Turn where
  parseJSON = withObject "Turn" $ \o -> do
@@ -162,7 +149,7 @@ newTurn identity flow input created origin batchable = Turn identity flow input 
 
 data AgentState = AgentState { agentTurns :: [Turn], agentFields :: Object } deriving (Eq, Show)
 instance FromJSON AgentState where
- parseJSON = withObject "AgentState" $ \o -> AgentState <$> o .:? "turns" .!= [] <*> pure (KM.delete "turns" o)
+ parseJSON = withObject "AgentState" $ \o -> AgentState <$> o .: "turns" <*> pure (KM.delete "turns" o)
 instance ToJSON AgentState where toJSON state = Object (KM.insert "turns" (toJSON (agentTurns state)) (agentFields state))
 stateJSON :: AgentState -> Value
 stateJSON = toJSON
@@ -239,10 +226,13 @@ jsonText = TE.decodeUtf8 . BL.toStrict . encode
 parseJSONText :: Text -> Value
 parseJSONText = fromMaybe Null . decode . BL.fromStrict . TE.encodeUtf8
 
+maxTextLength :: Int
+maxTextLength = 16000
+
 messageText :: Value -> Either Text Text
 messageText value = case value `fallback` str "" of
- String content | T.length content <=16000 -> Right (T.strip content)
- _ -> Left "Message must be text, at most 16000 characters"
+ String content | T.length content <= maxTextLength -> Right (T.strip content)
+ _ -> Left ("Message must be text, at most " <> T.pack (show maxTextLength) <> " characters")
 
 textFieldP :: Text -> Int -> Value -> Parser Text
 textFieldP k n v = case get v k of
@@ -251,7 +241,9 @@ textFieldP k n v = case get v k of
 stringsP :: Text -> Bool -> Value -> Parser [Text]
 stringsP name nonempty value = do
  values <- parseJSON value
- unless (length values <= 50 && (not nonempty || not (null values)) && all (\t -> not (T.null (T.strip t)) && T.length t <= 16000) values) $ fail (T.unpack name ++ " must be a list of nonempty strings")
+ let filled t = not (T.null (T.strip t)) && T.length t <= maxTextLength
+     present = not nonempty || not (null values)
+ unless (length values <= 50 && present && all filled values) $ fail (T.unpack name ++ " must be a list of nonempty strings")
  pure values
 nameP :: Value -> Parser Text
 nameP value = do
@@ -262,7 +254,6 @@ onlyFields :: [Text] -> Value -> Parser ()
 onlyFields allowed = withObject "record" $ \fields -> unless (all ((`elem` allowed) . K.toText) (KM.keys fields)) (fail "Unknown field in response")
 
 data Population = Population AgentId [AgentId] deriving (Eq, Show)
--- Storage supplies creation/ID order. The first existing agent remains Chief.
 populationRoster :: NonEmpty AgentId -> Population
 populationRoster (leader :| rest) = Population leader rest
 populationChief :: Population -> AgentId

@@ -3,8 +3,11 @@
 {-# OPTIONS_GHC -Werror=incomplete-patterns #-}
 module Execution where
 
+import Admission (withAdmission)
 import Control.Concurrent
 import Control.Concurrent.Async
+import Control.Concurrent.STM (atomically, modifyTVar', readTVarIO)
+import Cancellation (newCancellation, signalCancel, isCancelled)
 import Control.Exception
 import Control.Monad
 import Data.Aeson hiding (pairs)
@@ -19,7 +22,9 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import GHC.Clock
 import System.Directory
+import qualified Clock
 import Types
+import qualified Telemetry
 import qualified Store as DB
 import Population
 import Workspace
@@ -31,8 +36,6 @@ import qualified GroupChat as G
 data ConversationArchive = ConversationArchive Text [Value]
 data Retention = Retention Value [ConversationArchive]
 
--- Archive decisions depend only on the snapshot. Writing archives still precedes
--- saving the reduced state, so interruption cannot discard unarchived history.
 retainConversation :: Value -> Retention
 retainConversation state = foldl (apply bounded) (foldl (apply counted) (Retention state []) fields) fields
  where
@@ -57,18 +60,18 @@ trimConversation :: Service -> Text -> IO ()
 trimConversation s a = do
  state <- stateJSON <$> agentState s a
  let Retention final archives = retainConversation state
- forM_ archives $ \(ConversationArchive field rows) -> newId >>= \i -> writeJSON (archivePath s a (field<>"/"<>i)) (arr rows)
+ forM_ archives $ \(ConversationArchive field rows) -> newId >>= \i -> writeArchive s (ArchiveKey a (field<>"/"<>i)) (arr rows)
  when (final/=state) (decodeValue 500 final >>= saveState s a)
-submitTurn :: Service -> Text -> Value -> IO Value
-submitTurn s a d = do
+submitTurn :: Telemetry.RequestTransport -> Maybe Telemetry.ClientContext -> Service -> Text -> Value -> IO Value
+submitTurn transport context s a d = do
  input <- either (failure 400) pure (messageText (get d "text"))
  let flowValue=get d "flow" `fallback` str "chat"
  attachments <- resolveAttachments s a (get d "attachments" `fallback` arr []) True
  require (not (T.null input) || not (null attachments)) 400 "Write a message or attach a file"
  flow <- decodeValue 400 flowValue
- binary <- codexBinary
- require (isJust binary) 503 "Codex CLI is missing. Install it and run codex login."
- when (flow==Computer) $ blindly s >>= doesFileExist >>= \built -> require built 503 "Blindly4 is not built. Run ./build/start.sh to build it."
+ selected <- runModelSettings s a
+ void (providerFor s selected)
+ when (flow==Computer) $ blindly s >>= doesFileExist >>= \built -> require built 503 "Computer helper is missing. Reinstall Sapiens to repair it."
  stopped <- readIORef (serviceStopping s)
  require (not stopped) 503 "Server is shutting down"
  requireActive s a
@@ -88,6 +91,14 @@ submitTurn s a d = do
      agentState s a >>= saveState s a . enqueueTurn (RunId i) flow message time
      pure i
    DB.message s i input attachments
+   let count kind = length (filter ((==kind) . (`at` "kind")) attachments)
+       counts = Telemetry.AttachmentCounts (count "voice") (count "image") (count "document") (count "link") (count "filepath")
+       details = Telemetry.RequestDetails
+        { Telemetry.requestAgent=AgentId a,Telemetry.requestFlow=flow,Telemetry.requestClarification=isJust workload
+        , Telemetry.requestProvider=providerName (selectionProvider selected),Telemetry.requestModel=selectionModel selected
+        , Telemetry.requestEffort=selectionEffort selected,Telemetry.requestAttachments=counts
+        , Telemetry.requestTransport=transport,Telemetry.requestClient=context }
+   emitTelemetry s (\identity -> Telemetry.RequestAccepted identity details)
    DB.forgetDrafts s a attachments
    DB.project s a
    trimConversation s a
@@ -106,11 +117,11 @@ turnAction s a identity rawAction = do
  turn <- maybe (failure 404 "Unknown active turn") pure (find ((==RunId identity) . turnId) (agentTurns state))
  work <- D.findWork s (RunId identity)
  require (not (maybe False (any ((==Just (RunId identity)) . D.callParent) . D.workCalls . fst) work)) 409 "This request was delegated; use the recipient call controls"
- runs <- readMVar (serviceRuns s)
+ runs <- readTVarIO (serviceRuns s)
  change <- turnResult (controlTurn action (M.member (batchLeader turn) runs) turn state)
  case change of
   SaveTurns changed -> saveState s a changed
-  StopTurn identity -> forM_ (M.lookup identity runs) $ \run -> writeIORef (runCancel run) True
+  StopTurn identity -> forM_ (M.lookup identity runs) (atomically . signalCancel . runCancel)
  DB.project s a
  trimConversation s a
  D.reconcileWorks s
@@ -174,11 +185,11 @@ settleRun outcome time ids turn state = result
 
 finish :: Service -> Run -> Turn -> Either SomeException (Text,[Value]) -> IO ()
 finish s run turn outcome = do
- stop <- readIORef (runCancel run)
+ stop <- atomically (isCancelled (runCancel run))
  let a=agentIdText (runOwner run); i=runIdText (runId run)
      completed=runOutcome stop outcome
      (output,logs,failureText)=outcomeFields completed
- writeJSON (archivePath s a ("runs/"<>i)) (obj [("output",str output),("logs",arr logs),("error",maybe Null str failureText)])
+ writeArchive s (ArchiveKey a ("runs/"<>i)) (obj [("output",str output),("logs",arr logs),("error",maybe Null str failureText)])
  state <- agentState s a
  time <- now
  ids <- decodeValue 500 (turnField turn "batch_members" `fallback` toJSON [turnId turn]) :: IO [RunId]
@@ -201,34 +212,35 @@ reserveBatch batch tick slot batching state = (marked,snapshot,execution)
 
 launch :: Service -> Text -> NonEmpty Turn -> Pulse -> Int -> Bool -> IO ()
 launch s a batch tick slot batching = do
+ config <- runModelSettings s a
  state <- agentState s a
  let (marked,snapshot,execution) = reserveBatch batch tick slot batching state
      i=turnId (NE.head batch)
  saveState s a marked
- cancel <- newIORef False
+ cancel <- atomically newCancellation
  process <- newMVar Nothing
  activity <- newIORef empty
  deadline <- (+1800000000000) <$> getMonotonicTimeNSec
- let run=Run (AgentId a) i slot cancel process activity deadline
- modifyMVar_ (serviceRuns s) (pure . M.insert i run)
+ let run=Run (AgentId a) i slot cancel process activity deadline config
+ atomically (modifyTVar' (serviceRuns s) (M.insert i run))
  DB.pulseCall s tick a "chatInput" slot (nub [at (turnField t "origin") "group" | t <- NE.toList batch,has (turnField t "origin") "group"])
  DB.project s a
- void $ forkIO $ do
-  result <- try (withActor s a (Just "chatInput") (if has (turnField execution "origin") "group" then G.runGroup s run execution else D.runDecision s run execution snapshot))
+ afterCommit s $ void $ forkIOWithUnmask $ \unmask -> do
+  let job = if has (turnField execution "origin") "group" then G.runGroup s run execution else D.runDecision s run execution snapshot
+  result <- try (unmask $ withActor s a (Just chatInputActor) job)
   locked s $ finish s run execution result `finally` do
    lease <- readIORef (serviceLease s)
    when (lease==Just (AgentId a,i)) $ writeIORef (serviceLease s) Nothing
-   modifyMVar_ (serviceRuns s) (pure . M.delete i)
+   atomically (modifyTVar' (serviceRuns s) (M.delete i))
    D.pendingWorks s
    G.reconcileGroups s
-   G.dispatchGroups s
+   G.projectQueuedGroups s
    notifyChange s
 publish :: Service -> Text -> Pulse -> IO ()
 publish s a tick = forM_ [1,2] $ \slot -> do
  state <- agentState s a
  let document=stateJSON state
-     scheduled=pulseFrequency tick==Bph60
-     eligible item=has (get item "origin") "routine" == scheduled
+     eligible _=True
  case find eligible (items document "output_buffer") of
   Nothing -> pure ()
   Just item -> do
@@ -244,78 +256,54 @@ publish s a tick = forM_ [1,2] $ \slot -> do
    trimConversation s a
 admit :: Service -> Text -> Pulse -> IO ()
 admit s a tick = do
- runs <- readMVar (serviceRuns s)
+ runs <- readTVarIO (serviceRuns s)
  state <- agentState s a
  mapM_ (\(Admission batch slot batching) -> launch s a batch tick slot batching)
   (admission (AgentId a) [(runOwner run,runSlot run) | run <- M.elems runs] state tick)
+
+chatInputActor :: Text
+chatInputActor = "chatInput"
 
 data Admission = Admission (NonEmpty Turn) Int Bool
 admission :: AgentId -> [(AgentId,Int)] -> AgentState -> Pulse -> Maybe Admission
 admission owner runs state tick
  | owner `notElem` owners && length owners>=4 = Nothing
- | first:_ <- legacy, null mine, not scheduled = Just (Admission (first :| []) 0 False)
- | slot:_ <- available, Just batch <- NE.nonEmpty queued, all (/=0) mine = Just (Admission (if scheduled then NE.head batch :| [] else batch) slot True)
+ | first:_ <- legacy, null mine = Just (Admission (first :| []) 0 False)
+ | slot:_ <- available, Just batch <- NE.nonEmpty queued, all (/=0) mine = Just (Admission (routineFirst batch) slot True)
  | otherwise = Nothing
  where
  owners=nub (map fst runs)
  mine=[slot | (agent,slot)<-runs,agent==owner]
  available=[n | n<-[1,2],n `notElem` mine]
- scheduled=pulseFrequency tick==Bph60
- queued=[t | t<-agentTurns state,turnStatus t==Queued,boolean (turnField t "batchable"),has (turnField t "origin") "routine"==scheduled]
+ queued=[t | t<-agentTurns state,turnStatus t==Queued,boolean (turnField t "batchable")]
  legacy=[t | t<-agentTurns state,turnStatus t==Queued,not (boolean (turnField t "batchable"))]
+ routine t = has (turnField t "origin") "routine"
+ routineFirst batch
+  | routine (NE.head batch) = NE.head batch :| []
+  | otherwise = NE.fromList (filter (not . routine) (NE.toList batch))
 onPulse :: Service -> Pulse -> IO ()
 onPulse s tick = do
  R.dispatch s tick
- when (pulseFrequency tick==Bph60 || (pulseFrequency tick==Bpm60 && even (pulseNumber tick))) $ do
-  D.pendingWorks s
-  G.reconcileGroups s
-  G.dispatchGroups s
-  rows <- DB.agents s
-  forM_ rows $ \row -> do
-   let a=at row "id"
-   inactive <- retired s a
-   unless inactive $ do
-    publish s a tick
-    admit s a tick
-    when (pulseFrequency tick==Bph60) $ admit s a tick
-advanceDeadline :: Frequency -> Int -> Int -> (Int,Int)
-advanceDeadline frequency time due = (elapsed,due+elapsed*interval)
- where
- interval=periodMillis frequency
- elapsed=(time-due) `div` interval+1
-
-milliseconds :: IO Int
-milliseconds = fromIntegral . (`div` 1000000) <$> getMonotonicTimeNSec
+ D.pendingWorks s
+ G.reconcileGroups s
+ G.projectQueuedGroups s
+ rows <- DB.agents s
+ forM_ rows $ \row -> do
+  let a=at row "id"
+  inactive <- retired s a
+  unless inactive $ publish s a tick >> admit s a tick
 startExecution :: Service -> IO ()
 startExecution s = modifyMVar_ (serviceWorker s) $ \existing -> case existing of
  Just _ -> pure existing
- Nothing -> Just <$> async loop
- where
- loop = do
-  t <- milliseconds
-  deadlines <- newIORef (M.fromList [(f,t+periodMillis f) | f <- [minBound..maxBound]])
-  let step = do
-       stopped <- readIORef (serviceStopping s)
-       unless stopped $ do
-        locked s $ do
-         config <- corporaSettings s
-         pulse <- readIORef (servicePulse s)
-         let active=corporaStatus config==Active
-         writeIORef (servicePulse s) (put "running" (Bool active) pulse)
-         time <- milliseconds
-         if not active then writeIORef deadlines (M.fromList [(f,time+periodMillis f) | f <- [minBound..maxBound]]) else forM_ [minBound..maxBound] $ \frequency -> do
-          let key=wireName frequency
-          due <- fromMaybe time . M.lookup frequency <$> readIORef deadlines
-          when (time>=due) $ do
-           let (elapsed,next)=advanceDeadline frequency time due
-           modifyIORef' deadlines (M.insert frequency next)
-           current <- readIORef (servicePulse s)
-           let number=int (get (get current "numbers") key)+elapsed; numbers=put key (num number) (get current "numbers"); identity=at current "id"
-           writeIORef (servicePulse s) (put "numbers" numbers current)
-           DB.saveSingleton s DB.SystemPulse (obj [("pulse",str identity),("numbers",numbers)])
-           onPulse s (Pulse identity frequency number)
-        threadDelay 50000
-        step
-  step
+ Nothing -> Just <$> Clock.subscribe (serviceClock s) (\number -> do
+  stopped <- readIORef (serviceStopping s)
+  unless stopped $ void $ withAdmission (serviceAdmission s) True $ locked s $ do
+   config <- corporaSettings s
+   pulse <- readIORef (servicePulse s)
+   let active=corporaStatus config==Active
+       identity=at pulse "id"
+       numbers=obj [("bpm120",toJSON number)]
+   writeIORef (servicePulse s) (merge pulse (obj [("running",Bool active),("numbers",numbers)]))
+   when active $ onPulse s (Pulse identity Bpm120 (fromIntegral number)))
 stopRuns :: Service -> IO ()
-stopRuns s = readMVar (serviceRuns s) >>= mapM_ (\run -> writeIORef (runCancel run) True) . M.elems
+stopRuns s = readTVarIO (serviceRuns s) >>= mapM_ (atomically . signalCancel . runCancel) . M.elems

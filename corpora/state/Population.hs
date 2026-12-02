@@ -5,32 +5,33 @@ module Population where
 import Control.Exception
 import Control.Monad
 import Data.Aeson hiding (pairs)
+import qualified Data.Map.Strict as Map
 import Data.Char
-import Data.IORef
 import System.Random (randomRIO)
 import Data.Maybe
 import Data.Text (Text)
 import qualified Data.Text as T
-import Database.SQLite.Simple (SQLData(..))
 import System.Directory
 import System.Environment
 import System.FilePath
-import System.Info
 import Types
+import Environment (EnvironmentRecord(..), deviceKey, readNativeDevice, sameDevice)
+import Platform (ClientOS(..), nativeOS)
+import TelemetryWire (osName)
 import qualified Store as DB
 import Memo
 import Workspace (seedMemoBookmark)
 
 settings :: Service -> Text -> IO Value
-settings s a = readJSON (agentRoot s a </> "host.json") empty
+settings s a = loadValue s ("settings/"<>a) empty
 retired :: Service -> Text -> IO Bool
 retired s a = (/= Null) . (`get` "retired_at") <$> settings s a
 requireActive :: Service -> Text -> IO ()
 requireActive s a = DB.agent s a >> retired s a >>= \r -> require (not r) 409 "This Sapi is retired. Ask the chief to rehire it before assigning or running work."
 directory :: Service -> IO Value
-directory s = readJSON (serviceRoot s </> "agentpy/corpora/directory.json") empty
+directory s = loadValue s "directory" empty
 saveDirectory :: Service -> Value -> IO ()
-saveDirectory s = writeJSON (serviceRoot s </> "agentpy/corpora/directory.json")
+saveDirectory s = saveValue s "directory"
 resolve :: Service -> Text -> Bool -> IO Text
 resolve s name includeRetired = do
  rows <- DB.agents s
@@ -69,39 +70,17 @@ assignManager s a parent = do
  let entry = get d a; old = get entry "parent"
  saveDirectory s (put a (put "parent" parent entry) d)
  when (old /= parent) $ DB.record s [a] a "sapi.manager.changed" (obj [("previous",old),("manager",parent)]) "admin" Nothing
-executionSettings :: Service -> Text -> IO ExecutionSettings
-executionSettings s a = do
- let p = agentRoot s a </> "run-settings.json"
- exists <- doesFileExist p
- readJSON (if exists then p else agentRoot s a </> "execution.json") (ExecutionSettings Normal)
 ensureAgent :: Service -> Value -> IO ()
 ensureAgent s row = do
- let a = at row "id"; root = agentRoot s a; work = workspaceRoot s a; p = root </> "state.json"
- createDirectoryIfMissing True root
+ let a=at row "id"; work=workspaceRoot s a
+ let allowed c = isAscii c && (isAlphaNum c || c `elem` ("_-"::String))
+ require (not (T.null a) && T.all allowed a) 500 "Invalid saved Sapi identity"
  createDirectoryIfMissing True work
  ensureMemo work (at row "name") (at row "role") `catch` (\(_::APIError) -> pure ())
  seedMemoBookmark s a
- exists <- doesFileExist p
- unless exists $ writeJSON p (obj [("schema_version",num 3),("agid",str a),("revision",num 1),("turns",arr []),("chat",arr []),("events",arr []),("event_sequence",num 0),("last_output",Null)])
- v <- readJSON p empty
- require (get v "schema_version" `elem` map num [1,2,3]) 500 "Unsupported agent state schema"
- require (at v "agid" == a) 500 "Agent ID does not match saved state"
- when (int (get v "schema_version") < 3) $ do
-  let version = int (get v "schema_version"); backup = root </> ("legacy-state-v" ++ show version ++ ".json")
-  backed <- doesFileExist backup
-  unless backed $ copyFile p backup
-  validated (migrateAgentState version v) >>= saveState s a
- d <- directory s
- unless (has d a) $ saveDirectory s (put a (obj [("parent",Null),("scope",str "")]) d)
+ state <- agentState s a
+ require (at (stateJSON state) "agid"==a) 500 "Agent ID does not match saved state"
  setManifests s row
-migrateAgentState :: Int -> Value -> Validation AgentState
-migrateAgentState version v =
- let old = items v (if version == 1 then "jobs" else "turns")
-     migrate t = let base = selectPresent ["id","flow","status","created","error","warning"] t; input = get t (if version==1 then "task" else "input") in merge (put "input" input base) (if at t "status" == "budget_blocked" then obj [("status",str "interrupted"),("error",str "Former budget block removed; retry to continue")] else empty)
-     state = select ["agid","revision","chat","events","event_sequence","last_output"] v
-     migrateMessage m = if has m "job" then put "turn" (get m "job") (remove ["job"] m) else m
- in validateValue 500 parseJSON (merge state (obj [("schema_version",num 3),("turns",arr [migrate t | t <- old,at t "flow" `elem` ["chat","computer"]]),("chat",arr (map migrateMessage (items v "chat"))),("events",arr (map migrateMessage (items v "events")))]))
-
 setManifests :: Service -> Value -> IO ()
 setManifests s row = do
  let a = at row "id"; root = agentRoot s a </> "manifests"
@@ -114,11 +93,12 @@ setManifests s row = do
  config <- corporaSettings s
  writeText (root </> "corpora-scope.md") (corporaScope config)
 blindly :: Service -> IO FilePath
-blindly s = fromMaybe (repositoryRoot s </> if os == "mingw32" then "submodules/blindly4/.build/windows/blindly4.exe" else "submodules/blindly4/.build/release/blindly4") <$> lookupEnv "SAPIENS_BLINDLY_BINARY"
+blindly s = fromMaybe (repositoryRoot s </> built) <$> lookupEnv "SAPIENS_BLINDLY_BINARY"
+ where built = if nativeOS == Windows then "submodules/blindly4/.build/windows/blindly4.exe" else "submodules/blindly4/.build/release/blindly4"
 shellQuote :: FilePath -> Text
-shellQuote p = "'" <> T.replace "'" (if os == "mingw32" then "''" else "'\"'\"'") (T.pack p) <> "'"
+shellQuote p = "'" <> T.replace "'" (if nativeOS == Windows then "''" else "'\"'\"'") (T.pack p) <> "'"
 shellCommand :: FilePath -> Text
-shellCommand p = (if os == "mingw32" then "& " else "") <> shellQuote p
+shellCommand p = (if nativeOS == Windows then "& " else "") <> shellQuote p
 randomAvatar :: [Text] -> IO (Text,Text)
 randomAvatar used = do
  let faces=[l<>m<>r | (l,r)<-[("◕","◕"),("◠","◠"),("•","•"),("⌐■","■"),("≧","≦"),("◉","◉"),("^","^"),("¬","¬")],m<-["‿","ᴗ","ω","▽","ᵕ","﹏","o","∇"]]
@@ -129,19 +109,6 @@ randomAvatar used = do
  palette <- randomRIO (0,length colors-1)
  suffix <- if null available then ("✦"<>) . T.take 4 <$> newId else pure ""
  pure (choices!!index<>suffix,colors!!palette)
-repairAvatars :: Service -> IO ()
-repairAvatars s = do
- used <- newIORef []
- rows <- DB.agents s
- forM_ rows $ \row -> do
-  known <- readIORef used
-  face <- if at row "face" `elem` known then do
-   (face,color) <- randomAvatar known
-   DB.executeSQL s "UPDATE agents SET face=?,color=? WHERE id=?" [SQLText face,SQLText color,sqlId row]
-   pure face
-   else pure (at row "face")
-  modifyIORef' used (face:)
- where sqlId row=SQLText (at row "id")
 data AgentDraft = AgentDraft
  { draftName :: Text, draftRole :: Text
  , preferredColor :: Maybe Text, preferredFace :: Maybe Text
@@ -167,16 +134,19 @@ createAgent s d = do
      selectedColor = fromMaybe randomColor color
  time <- now
  let row = toJSON (AgentProfile (AgentId a) name role selectedColor selected time)
+ createDirectoryIfMissing True (serviceRoot s </> "agentpy/agents")
+ createDirectory (agentRoot s a)
+ saveValue s ("states/"<>a) (obj
+  [ ("schema_version",num 3),("agid",str a),("revision",num 1),("turns",arr []),("chat",arr []),("events",arr [])
+  , ("event_sequence",num 0),("last_output",Null),("initial_manager",parent) ])
  DB.addAgent s row
- dir <- directory s
- saveDirectory s (put a (obj [("parent",parent),("scope",str "")]) dir)
+ assignManager s a parent
  ensureAgent s row
  DB.record s [a] a "sapi.created" (put "manager" parent row) "admin" Nothing
  pure row
 identityEdit :: Value -> Validation (Text,Text)
 identityEdit d = do
- check (all (`elem` ["name","role","manager","execution"]) (keys d)) 400 "Unknown or inactive setting"
- when (has d "execution") $ check (keys (get d "execution") == ["mode"] && at (get d "execution") "mode" `elem` ["normal","deep"]) 400 "Choose Normal or Deep work; call timeouts are managed globally"
+ check (all (`elem` ["name","role","manager"]) (keys d)) 400 "Unknown or inactive setting"
  name <- validateValue 400 nameP d
  role <- validateValue 400 (textFieldP "role" 60) d
  pure (name,role)
@@ -188,8 +158,8 @@ updateAgent s a d = do
  state <- agentState s a
  require (not (any ((`elem` [Queued,Running]) . turnStatus) (agentTurns state))) 409 "Wait for this Sapi's current turn before changing its identity"
  when (has d "manager") $ validateManager s a (get d "manager") >>= assignManager s a
- when (has d "execution") $ writeJSON (agentRoot s a </> "run-settings.json") (get d "execution")
- DB.executeSQL s "UPDATE agents SET name=?,role=? WHERE id=?" [SQLText name,SQLText role,SQLText a]
+ row <- DB.agent s a
+ DB.addAgent s (merge row (obj [("name",str name),("role",str role)]))
  DB.record s [a] a "sapi.updated" d "admin" Nothing
  DB.agent s a >>= setManifests s
  pure (obj [("id",str a),("name",str name),("role",str role)])
@@ -249,19 +219,105 @@ changeRetirement s a retire reason = do
    forM_ (pairs d) $ \(child,entry) -> when (at entry "parent" == a) $ retired s child >>= \r -> retirementResult (if r then Right () else Left ActiveReports)
   time <- now
   cfg <- settings s a
-  writeJSON (agentRoot s a </> "host.json") (retirementSettings retire reason time cfg)
+  saveValue s ("settings/"<>a) (retirementSettings retire reason time cfg)
   unless retire $ do
    let parent = at (get d a) "parent"
    unless (T.null parent) $ retired s parent >>= \r -> when r (assignManager s a (str chief))
   DB.record s [a] a (if retire then "sapi.retired" else "sapi.restored") (obj [("reason",str reason)]) "admin" Nothing
   pure (obj [("id",str a),("retired",Bool retire),("changed",Bool True)])
 corporaSettings :: Service -> IO CorporaConfig
-corporaSettings s = readJSON (serviceRoot s </> "corpora-settings.json") (CorporaConfig Nothing "This computer" "" Active 1 mempty)
+corporaSettings s = loadValue s "corpora-settings" (CorporaConfig Nothing "This computer" "" Active 1 mempty)
+environmentKey :: Text
+environmentKey = "local/environment"
+ensureEnvironment :: Service -> IO ()
+ensureEnvironment s = do
+ machineKey <- fmap deviceKey <$> readNativeDevice (serviceClock s)
+ stored <- loadValue s environmentKey Nothing
+ unless (maybe True (sameDevice machineKey) stored) $
+  saveValue s environmentKey (Nothing :: Maybe EnvironmentRecord)
+adoptEnvironment :: Service -> EnvironmentRecord -> IO ()
+adoptEnvironment s record = do
+ stored <- loadValue s environmentKey Nothing
+ unless (stored == Just record) (saveValue s environmentKey record)
 corporaIdentity :: Service -> IO Value
 corporaIdentity s = do
  cfg <- corporaSettings s
+ machine <- loadValue s environmentKey (Nothing :: Maybe EnvironmentRecord)
  identity <- readJSON (serviceRoot s </> "corpora-identity.json") empty
  chief <- DB.mainAgent s
  row <- if T.null chief then pure empty else DB.agent s chief
  template <- prompt s "corpora-settings-request"
- pure $ merge (remove ["operations"] (toJSON cfg)) (obj [("id",get identity "corpora_id"),("name",toJSON (corporaName cfg) `fallback` str ("CORPORA · " <> at row "name")),("chief_id",str chief),("settings_template",str (T.strip template)),("stopping",Bool False)])
+ let place = obj [("id",toJSON (environmentId <$> machine)),("os",str (osName nativeOS))]
+ let title = toJSON (corporaName cfg) `fallback` str ("CORPORA · " <> at row "name")
+     summary = obj
+      [ ("id",get identity "corpora_id"), ("name",title), ("chief_id",str chief)
+      , ("settings_template",str (T.strip template)), ("stopping",Bool False), ("environment",place) ]
+ pure (merge (remove ["operations"] (toJSON cfg)) summary)
+
+data ModelSettingsDraft = ModelSettingsDraft
+ { modelSettingsRevision :: Int, modelSettingsDefault :: ModelSelection, modelSettingsOverrides :: Map.Map Text ModelSelection }
+ deriving (Eq, Show)
+instance FromJSON ModelSettingsDraft where
+ parseJSON value = do
+  onlyFields ["revision","defaults","overrides"] value
+  withObject "Model settings draft" (\o -> do
+   revision <- o .: "revision"
+   defaults <- o .: "defaults"
+   overrides <- o .: "overrides"
+   unless (revision >= 0 && Map.size overrides <= 1000) $ fail "Invalid model settings revision or override count"
+   pure (ModelSettingsDraft revision defaults overrides)) value
+instance ToJSON ModelSettingsDraft where
+ toJSON draft = obj
+  [ ("revision",num (modelSettingsRevision draft)),("defaults",toJSON (modelSettingsDefault draft))
+  , ("overrides",toJSON (modelSettingsOverrides draft)) ]
+
+activeModelSettings :: Service -> IO (Maybe ModelSettingsDraft)
+activeModelSettings s = loadValue s "model-settings" Nothing
+
+readModelSettings :: Service -> IO ModelSettingsDraft
+readModelSettings s = activeModelSettings s >>= maybe configuredDefault pure
+ where configuredDefault = (\configured -> ModelSettingsDraft 0 (providersDefault configured) Map.empty) <$> readProviders (repositoryRoot s)
+
+data ProviderModel = ProviderModel { modelName :: Text, modelLabel :: Text, modelEfforts :: [Text], modelDefaultEffort :: Text, modelIsDefault :: Bool }
+instance FromJSON ProviderModel where
+ parseJSON = withObject "Provider model" $ \o -> ProviderModel <$> o .: "model" <*> o .: "displayName"
+  <*> o .: "efforts" <*> o .: "defaultReasoningEffort" <*> o .: "isDefault"
+instance ToJSON ProviderModel where
+ toJSON m = obj
+  [ ("model",str (modelName m)),("displayName",str (modelLabel m)),("efforts",toJSON (modelEfforts m))
+  , ("defaultReasoningEffort",str (modelDefaultEffort m)),("isDefault",Bool (modelIsDefault m)) ]
+
+data EventFormat = CodexJson | ClaudeStream | AgyStream
+instance FromJSON EventFormat where
+ parseJSON = withText "Provider event format" $ \format -> case format of
+  "codex-json" -> pure CodexJson
+  "claude-stream" -> pure ClaudeStream
+  "agy-stream" -> pure AgyStream
+  _ -> fail "Unknown provider event format"
+
+data Provider = Provider
+ { providerId :: ProviderId, providerLabel :: Text, providerCommand :: FilePath, providerPaths :: [FilePath], providerLogin :: Text
+ , providerStatus :: [String], providerRun :: [Text], providerEffort :: [Text], providerEvents :: EventFormat
+ , providerRecommended :: ModelSelection, providerModels :: [ProviderModel] }
+instance FromJSON Provider where
+ parseJSON = withObject "Provider" $ \o -> Provider <$> (ProviderId <$> o .: "id") <*> o .: "name" <*> o .: "binary" <*> o .: "paths" <*> o .: "login"
+  <*> o .: "status" <*> o .: "run" <*> o .: "effort" <*> o .: "events" <*> o .: "recommended" <*> o .: "models"
+
+data Providers = Providers { providersDefault :: ModelSelection, providersList :: [Provider], providersUpcoming :: Map.Map Text Text }
+instance FromJSON Providers where
+ parseJSON = withObject "Providers" $ \o -> Providers <$> o .: "default" <*> o .: "providers" <*> o .: "upcoming"
+
+readProviders :: FilePath -> IO Providers
+readProviders root = either (failure 500 . T.pack) pure =<< eitherDecodeFileStrict' (root </> "corpora/providers.json")
+
+saveModelSettings :: Service -> ModelSettingsDraft -> IO ModelSettingsDraft
+saveModelSettings s requested = do
+ current <- activeModelSettings s
+ let revision = maybe 0 modelSettingsRevision current
+     overrides = maybe Map.empty modelSettingsOverrides current
+ require (modelSettingsRevision requested == revision) 409 "Model settings changed elsewhere. Close and reopen Models before saving."
+ forM_ (Map.keys (modelSettingsOverrides requested)) $ \owner -> do
+  unless (Map.lookup owner (modelSettingsOverrides requested) == Map.lookup owner overrides) $ requireActive s owner
+ let saved=requested {modelSettingsRevision=revision+1}
+ saveValue s "model-settings" saved
+ pure saved

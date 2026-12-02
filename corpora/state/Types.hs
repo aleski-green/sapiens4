@@ -5,18 +5,19 @@
 {-# OPTIONS_GHC -Werror=incomplete-patterns #-}
 module Types (module Types, module Domain) where
 
+import Admission
 import Domain
+import qualified Telemetry
 
 import Control.Concurrent
 import Control.Concurrent.STM (TVar, atomically, modifyTVar')
+import Cancellation (Cancellation)
 import Control.Concurrent.Async
 import Control.Exception
 import Control.Monad
 import Data.Aeson hiding (pairs)
 import Data.Aeson.Types (Parser, parseEither)
-import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString.Lazy as BL
-import qualified Data.ByteString as BS
 import Data.IORef
 import Data.List (find)
 import Data.Map.Strict (Map)
@@ -29,7 +30,9 @@ import qualified Data.Text.Encoding as TE
 import Data.Time
 import Data.Typeable
 import Data.Word (Word64)
-import Database.SQLite.Simple (Connection)
+import qualified V00_02_03Files as TypedFiles
+import qualified AppStorage as A
+import qualified Clock
 import qualified Data.UUID as UUID
 import qualified Data.UUID.V4 as UUID
 import System.Directory
@@ -55,19 +58,54 @@ instance Exception APIError
 data RunFailure = RunFailure Text [Value] deriving (Show,Typeable)
 instance Exception RunFailure
 
-data Run = Run { runOwner :: AgentId, runId :: RunId, runSlot :: Int, runCancel :: IORef Bool, runProcess :: MVar (Maybe ProcessHandle), runActivity :: IORef Value, runDeadline :: Word64 }
-data Service = Service { serviceRoot :: FilePath, repositoryRoot :: FilePath, serviceGuard :: MVar (), serviceFileLock :: FileLock, serviceStopping :: IORef Bool, serviceWorker :: MVar (Maybe (Async ())), serviceRuns :: MVar (Map RunId Run), serviceLease :: IORef (Maybe (AgentId, RunId)), serviceEndpoint :: IORef Text, servicePulse :: IORef Value, serviceActors :: MVar (Map ThreadId (Text,Maybe Text)), serviceDatabase :: MVar (Maybe Connection), serviceStates :: MVar (Map Text CachedAgentState)
- , serviceRevision :: TVar Integer, updateSubscribers :: TVar Int, snapshotFiles :: IORef (Set FilePath) }
+newtype ProviderId = ProviderId { providerName :: Text } deriving (Eq, Ord, Show)
+
+data ModelSelection = ModelSelection { selectionProvider :: ProviderId, selectionModel :: Text, selectionEffort :: Text }
+ deriving (Eq, Show)
+instance FromJSON ModelSelection where
+ parseJSON value = do
+  onlyFields ["provider","model","effort"] value
+  withObject "Model selection" (\o -> do
+   provider <- o .: "provider"
+   model <- o .: "model"
+   effort <- o .: "effort"
+   let providerValid = not (T.null provider) && T.length provider <= 80
+       modelValid = not (T.null model) && T.length model <= 200
+   unless (providerValid && modelValid && T.length effort <= 80) $ fail "Choose a model and effort"
+   pure (ModelSelection (ProviderId provider) model effort)) value
+instance ToJSON ModelSelection where
+ toJSON choice = obj [("provider",str (providerName (selectionProvider choice))),("model",str (selectionModel choice)),("effort",str (selectionEffort choice))]
+
+data Run = Run
+ { runOwner :: AgentId, runId :: RunId, runSlot :: Int, runCancel :: Cancellation, runProcess :: MVar (Maybe ProcessHandle)
+ , runActivity :: IORef Value, runDeadline :: Word64, runModelConfig :: ModelSelection }
+data Service = Service
+  { serviceAdmission :: Admission
+  , serviceRoot :: FilePath
+  , repositoryRoot :: FilePath
+  , serviceGuard :: MVar ()
+  , serviceFileLock :: FileLock
+  , serviceStopping :: IORef Bool
+  , serviceWorker :: MVar (Maybe (Async ()))
+  , serviceRuns :: TVar (Map RunId Run)
+  , serviceLease :: IORef (Maybe (AgentId, RunId))
+  , serviceEndpoint :: IORef Text
+  , servicePulse :: IORef Value
+  , serviceActors :: MVar (Map ThreadId (Text,Maybe Text))
+  , serviceStore :: A.Store
+  , serviceClock :: Clock.Clock
+ , serviceRevision :: TVar Integer, updateSubscribers :: TVar Int, snapshotFiles :: IORef (Set FilePath)
+ , serviceVoicePieces :: IORef (Map (Text,Text) Word64)
+ , serviceTelemetry :: IORef (Maybe Telemetry.Telemetry), serviceCorporaId :: Text }
+
+emitTelemetry :: Service -> (Telemetry.CorporaId -> Telemetry.Event) -> IO ()
+emitTelemetry s event = do
+ telemetry <- readIORef (serviceTelemetry s)
+ forM_ telemetry $ \reporter -> Telemetry.emit reporter (event (Telemetry.CorporaId (serviceCorporaId s)))
 
 notifyChange :: Service -> IO ()
-notifyChange s = atomically $ modifyTVar' (serviceRevision s) (+1)
+notifyChange s = afterCommit s $ atomically $ modifyTVar' (serviceRevision s) (+1)
 
--- Committed projections retain only turns that still depend on archive output.
-data ProjectionStatus = ProjectionPending | ProjectionCommitted [Turn]
-data CachedAgentState = CachedAgentState
- { cachedBytes :: BS.ByteString, cachedState :: AgentState, cachedProjection :: ProjectionStatus }
-
--- Pure validation retains the HTTP error contract; adapters choose when to throw.
 type Validation a = Either APIError a
 check :: Bool -> Int -> Text -> Validation ()
 check predicate code message = if predicate then Right () else Left (APIError code message)
@@ -106,9 +144,7 @@ newId = T.filter (/= '-') . UUID.toText <$> UUID.nextRandom
 fresh :: Text -> IO Text
 fresh prefix = (prefix <>) . T.take 12 <$> newId
 readJSON :: FromJSON a => FilePath -> a -> IO a
-readJSON p def = do
- exists <- doesFileExist p
- if exists then either (throwIO . userError) pure . eitherDecode =<< BL.readFile p else pure def
+readJSON = TypedFiles.readValue
 atomicBytes :: FilePath -> BL.ByteString -> IO ()
 atomicBytes p bytes = do
  createDirectoryIfMissing True (takeDirectory p)
@@ -123,9 +159,11 @@ atomicBytes p bytes = do
    require (fd >= 0) 500 "Cannot open durable temporary file"
    code <- syncCommit fd
    require (code == 0) 500 "Cannot synchronize temporary file"
-  let replace attempt = renameFile f p `catch` \(e::IOException) ->
-       if isPermissionError e && attempt < (100::Int) then threadDelay 10000 >> replace (attempt+1) else throwIO e
-  replace 0
+  let attempts = 4 :: Int
+      publish clock attempt = renameFile f p `catch` \(e::IOException) ->
+       if isPermissionError e && attempt < attempts then Clock.nextTick clock >> publish clock (attempt+1) else throwIO e
+  renameFile f p `catch` \(e::IOException) ->
+   if isPermissionError e then bracket Clock.start Clock.stop (\clock -> publish clock 1) else throwIO e
 #else
   fd <- Posix.handleToFd h
   Posix.fileSynchronise fd `finally` Posix.closeFd fd
@@ -133,41 +171,37 @@ atomicBytes p bytes = do
   bracket (Posix.openFd (takeDirectory p) Posix.ReadOnly Posix.defaultFileFlags) Posix.closeFd Posix.fileSynchronise
 #endif
 writeJSON :: ToJSON a => FilePath -> a -> IO ()
-writeJSON p = atomicBytes p . encode
+writeJSON = TypedFiles.writeValue
 locked :: Service -> IO a -> IO a
-locked s = withMVar (serviceGuard s) . const
+locked s action = withMVar (serviceGuard s) (const (A.transaction (serviceStore s) action))
 agentRoot :: Service -> Text -> FilePath
 agentRoot s a = serviceRoot s </> "agentpy/agents" </> T.unpack a
 workspaceRoot :: Service -> Text -> FilePath
 workspaceRoot s a = serviceRoot s </> "workspaces" </> T.unpack a
 agentState :: Service -> Text -> IO AgentState
-agentState s a = cachedState <$> agentStateInput s a
-
-agentStateInput :: Service -> Text -> IO CachedAgentState
-agentStateInput s a = do
- let path = agentRoot s a </> "state.json"
- exists <- doesFileExist path
- bytes <- if exists then BS.readFile path else pure (BL.toStrict (encode (AgentState [] KM.empty)))
- modifyMVar (serviceStates s) $ \cache -> case M.lookup a cache of
-  Just entry | cachedBytes entry == bytes -> pure (cache,entry)
-  _ -> do
-   state <- either (throwIO . userError) pure (eitherDecodeStrict' bytes)
-   let remaining = M.delete a cache
-       -- Large states still validate/project normally, without retaining their contents.
-       bounded entries
-        | M.size entries < 32 && sum (map (BS.length . cachedBytes) (M.elems entries)) + BS.length bytes <= 16*1024*1024 = entries
-        | otherwise = bounded (M.deleteMin entries)
-       entry = CachedAgentState bytes state ProjectionPending
-       updated = if BS.length bytes > 4*1024*1024 then remaining else M.insert a entry (bounded remaining)
-   pure (updated,entry)
+agentState s a = loadValue s ("states/"<>a) Null >>= decodeValue 500
 saveState :: Service -> Text -> AgentState -> IO ()
-saveState s a v = writeJSON (agentRoot s a </> "state.json") (put "revision" (num (int (get (stateJSON v) "revision") + 1)) (stateJSON v))
+saveState s a v = do
+ old <- loadValue s ("states/"<>a) Null
+ let next = stateJSON v
+ when (remove ["revision"] old /= remove ["revision"] next) $
+  saveValue s ("states/"<>a) (put "revision" (num (int (get old "revision")+1)) next)
+loadValue :: FromJSON a => Service -> Text -> a -> IO a
+loadValue s key def = A.getValue (serviceStore s) key >>= maybe (pure def) (decodeValue 500)
+saveValue :: ToJSON a => Service -> Text -> a -> IO ()
+saveValue s key = A.putValue (serviceStore s) key . toJSON
+data ArchiveKey = ArchiveKey Text Text
+
+readArchive :: Service -> ArchiveKey -> IO Value
+readArchive s (ArchiveKey a key) = loadValue s ("audit/"<>a<>"/"<>key) empty
+writeArchive :: Service -> ArchiveKey -> Value -> IO ()
+writeArchive s (ArchiveKey a key) = saveValue s ("audit/"<>a<>"/"<>key)
+afterCommit :: Service -> IO () -> IO ()
+afterCommit = A.afterCommit . serviceStore
 modifyState :: Service -> Text -> (Value -> Value) -> IO ()
 modifyState s a f = agentState s a >>= decodeValue 500 . f . stateJSON >>= saveState s a
 modifyTurns :: Service -> Text -> (Turn -> Turn) -> IO ()
 modifyTurns s a f = agentState s a >>= saveState s a . mapTurns f
-archivePath :: Service -> Text -> Text -> FilePath
-archivePath s a k = serviceRoot s </> "agentpy/corpora/archive" </> T.unpack a </> T.unpack k <.> "json"
 findId :: Text -> [Value] -> Maybe Value
 findId i = find ((== i) . (`at` "id"))
 readText :: FilePath -> IO Text
@@ -188,3 +222,7 @@ currentActor :: Service -> IO (Text,Maybe Text)
 currentActor s = do
  thread <- myThreadId
  fromMaybe ("admin",Nothing) . M.lookup thread <$> readMVar (serviceActors s)
+
+admitted :: Service -> Bool -> IO a -> IO a
+admitted s write action =
+ withAdmission (serviceAdmission s) write action >>= maybe (failure 503 "Application update in progress; work admission is closed") pure

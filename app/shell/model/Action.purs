@@ -5,17 +5,21 @@ import Prelude (class Eq)
 import Sapiens.Form as F
 import Sapiens.Browser as Browser
 import Data.Argonaut.Core (Json)
-import Halogen (SubscriptionId)
 import Sapiens.Domain as X
 import Sapiens.Model (DialogKind)
 import Sapiens.Navigation (Activity, Scope, Pane, Period)
 import Web.Event.Event (Event)
+
+data AppUpdateNotice = OfferAvailable | OfferHidden | Preparing | Blocked | Failed
 
 data Action
   = Initialize
   | LoadRegistry
   | Finalize
   | Poll
+  | TelemetryTick
+  | TelemetryConsent Boolean
+  | BrowserTelemetryConsent Boolean
   | Select String
   | SetScope Scope
   | Navigate Activity
@@ -46,6 +50,8 @@ data Action
   | GlobalEvent String Event
   | DrainNative
   | NativeReport Browser.NativeReport
+  | AppUpdateStatus AppUpdateNotice
+  | StartAppUpdate
   | MentionChoice Int
   | MentionCursor
   | RefreshTheme
@@ -64,9 +70,9 @@ data Action
   | VoicePiece X.VoicePiece
   | VoicePieceRejected String
   | VoiceCancel
-  | VoiceTick SubscriptionId
+  | VoiceProgress Number
   | VoiceSend
-  | VoiceFlush String
+  | VoiceResume
   | VoiceRetry String
   | Address String
   | OpenAddress
@@ -79,6 +85,7 @@ data Action
   | ScanFrame Int
   | UploadQR
   | StopScan
+  | OnboardingPoll Int
   | HostPairPoll Int
   | Install
   | Submit Event Action
@@ -88,7 +95,12 @@ data Action
 data Success = Refresh | CloseAndRefresh String | SavedPrompt String
 
 data DialogIntent
-  = SuggestNames
+  = ManageModelConnections
+  | Setup String
+  | SuggestNames
+  | EditModel F.ModelTarget F.ModelEdit
+  | ReloadModelSettings
+  | SaveModelSettings
   | CreateAgent
   | MentionGroup X.Entity
   | ResetRelay

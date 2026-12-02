@@ -13,6 +13,7 @@ import Foreign hiding (void)
 import Numeric
 import Domain (BrowserCommand(..), BrowserAction(..), BrowserTransition(..), browserTransition)
 import Host
+import DataRoot (containedPath)
 import Native
 import qualified Navigation as Navigation
 import System.Directory (doesFileExist)
@@ -122,7 +123,10 @@ applyTheme browser tab = do
 createTab :: Browser -> String -> String -> (Tab -> IO ()) -> IO ()
 createTab browser owner identity done = do
   let profile = concatMap (\byte -> let hex = showHex byte "" in replicate (2 - length hex) '0' ++ hex) $ B.unpack $ SHA.hash $ TE.encodeUtf8 $ T.pack owner
-  newView (arena browser) (window browser) (dataDirectory (host browser) </> "WebView2/Guests" </> profile) $ \result -> do
+  let root = dataDirectory (host browser)
+  folder <- containedPath root (root </> "WebView2/Guests" </> profile)
+  void (containedPath root (folder </> "EBWebView"))
+  newView (arena browser) (window browser) folder $ \result -> do
     view <- either (ioError . userError) pure result
     visible view False
     dead <- readIORef (disposed browser)
@@ -290,7 +294,6 @@ positionGuest browser = do
   let active = string (field "owner" message) ++ "/" ++ string (field "active" message)
       shown = boolean $ field "visible" message
   unless dead $ do
-    -- Menus must hide native panes even while tab creation is pending or failed.
     forM_ (M.toList current) $ \(key, tab) -> unless (shown && key == active) $
       void $ showWindow (container $ tabView tab) 0
     when shown $ forM_ (M.lookup active current) $ \tab -> do
@@ -306,4 +309,4 @@ closeBrowser :: Browser -> IO ()
 closeBrowser browser = do
   writeIORef (disposed browser) True
   current <- atomicModifyIORef' (tabs browser) (\value -> (M.empty, value))
-  forM_ current $ \tab -> writeIORef (tabAlive tab) False >> closeView (tabView tab)
+  foldr finally (pure ()) [writeIORef (tabAlive tab) False >> closeView (tabView tab) | tab <- M.elems current]

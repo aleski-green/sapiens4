@@ -15,7 +15,7 @@ import Effect.Exception (error, message)
 import Effect.Ref as Ref
 import Halogen as H
 import Foreign.Object as O
-import Libs4.Browser as B
+import Sapiens.BrowserFFI as B
 import Sapiens.Action (Action(..))
 import Sapiens.Connections as C
 import Sapiens.Data as D
@@ -76,7 +76,8 @@ handle runtime dispatch action = case action of
                   Left failure -> receivePair d.identity $ Left failure
                   Right value -> do
                     pairCode d.identity value ""
-                    paired <- H.liftAff $ try $ R.authenticate transport true
+                    permitted <- H.gets _.browserTelemetryEnabled
+                    paired <- H.liftAff $ try $ R.authenticate transport (R.Pair {metadataAllowed: permitted})
                     current <- H.get
                     if (_.identity <$> current.dialog) /= Just d.identity then liftEffect $ R.close transport else case paired of
                       Left failure -> receivePair d.identity $ Left failure
@@ -134,7 +135,9 @@ handle runtime dispatch action = case action of
                 let status = F.pairStatus value
                     invitation = status.invitation
                     link = if invitation.expires > now/1000.0 && D.b "enabled" value then R.invitationLink invitation else ""
-                    dates = O.fromFoldable $ map (\key -> Tuple key $ if D.n key value <= 0.0 then "Not recorded" else B.formatDate "" (D.json {dateStyle: "medium", timeStyle: "long"}) (B.timestamp $ D.n key value * 1000.0)) ["paired_at","last_connected_at"]
+                    recorded key = B.formatDate (B.Locale "") (D.json {dateStyle: "medium", timeStyle: "long"}) (B.timestamp $ D.n key value * 1000.0)
+                    shown key = if D.n key value <= 0.0 then "Not recorded" else recorded key
+                    dates = O.fromFoldable $ map (\key -> Tuple key $ shown key) ["paired_at","last_connected_at"]
                 E.modifyDialog id \current -> current {content=F.Pairing status,title=if D.b "paired" value then "Edit Pairing" else "New Pairing",fields=current.fields {dates=dates,expiration=B.timestamp $ invitation.expires*1000.0,link=link}}
                 H.modify_ \s -> s {records=map (\r -> if r.key == (F.contextCorpora d.record).key then r {paired=D.b "paired" value} else r) s.records}
                 when (link /= "" && link /= d.fields.link) $ E.attempt (toAffE $ B.qrImage link) $ receiveImage id link

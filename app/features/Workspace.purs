@@ -9,7 +9,7 @@ import Data.String as S
 import Data.Tuple (Tuple(..))
 import Foreign.Object as O
 import Effect (Effect)
-import Libs4.Browser as B
+import Sapiens.BrowserFFI as B
 import Sapiens.IdleTabs as IdleTabs
 import Sapiens.Action (Action(..))
 import Sapiens.Data as D
@@ -24,6 +24,11 @@ import Sapiens.Text as T
 native :: M.Model -> Boolean
 native = M.nativeWorkspace
 
+data FileView = Page | Plain
+
+fileView :: String -> FileView
+fileView path = if D.matches "\\.html?$" (S.toLower path) then Page else Plain
+
 bookmarks :: M.Model -> Array X.Bookmark
 bookmarks m = (M.workspace m).bookmarks
 
@@ -34,7 +39,6 @@ bookmark m tab = A.find (\b -> b.url == tab.url && matching b == Just tab.id) $ 
     Just t -> Just t
     Nothing -> A.find ((b.url == _) <<< _.url) (M.tabs m)
 
--- Only structural HTML is rendered. Attributes from a note never become app event handlers.
 memoNode :: String -> Json -> V.Html
 memoNode base node =
   let tag = D.s "tag" node
@@ -82,17 +86,29 @@ view m = V.node "main" [V.cls "workspace",V.id "workspace-panel",V.label "Agent 
         _ -> [V.text "Loading…"]
       else if native m then [V.text $ if tab.id /= "" then "" else "Open a URL or file to get started."]
       else if tab.path == "" then [V.text $ if tab.id /= "" && tab.url /= "about:blank" then "Open Sapiens4 desktop to browse this web page." else "Open a URL or file to get started."]
-      else [V.textNode "pre" [V.cls "workspace-text",V.label $ tab.title,V.style $ "font-size:" <> show ((if N.limit m.env < 3 then 12.6 else 13.0) * zoom) <> "px"] (case m.preview of
-        M.Ready _ (M.TextPreview value) -> value
-        M.Loading _ (Just (M.TextPreview value)) -> value
-        M.Failed _ error -> M.previewError error
-        _ -> "Loading…")]
+      else case fileView tab.path, content of
+        Page, Just value ->
+          [V.node "iframe"
+            [V.attr "sandbox" "",V.attr "srcdoc" value,V.label tab.title
+            ,V.style "flex:1;width:100%;border:0;background:#fff"] []]
+        _, _ ->
+          [V.textNode "pre"
+            [V.cls "workspace-text",V.label $ tab.title
+            ,V.style $ "font-size:"
+              <> show ((if N.limit m.env < 3 then 12.6 else 13.0) * zoom) <> "px"]
+            (maybe (case m.preview of
+              M.Failed _ error -> M.previewError error
+              _ -> "Loading…") identity content)]
   ,V.node "footer" [V.cls "workspace-footer"] [V.link "https://sapiens4.ai" "sapiens4.ai ↗"]]
   where
   tabs = M.tabs m
   tab = M.activeTab m
   memo = M.isMemoTab (M.notes m m.selected) tab
   zoom = if tab.zoom > 0.0 then tab.zoom else 1.0
+  content = case m.preview of
+    M.Ready _ (M.TextPreview value) -> Just value
+    M.Loading _ (Just (M.TextPreview value)) -> Just value
+    _ -> Nothing
   newTab = Browser $ Browser.Open (Browser.WebAddress "about:blank") Nothing
   zoomButton caption glyph factor = V.control [V.label caption] (glyph) (Browser $ Browser.Zoom factor)
   tabView all t =
@@ -113,10 +129,8 @@ view m = V.node "main" [V.cls "workspace",V.id "workspace-panel",V.label "Agent 
 sync :: IdleTabs.Timers -> M.Model -> Effect Unit
 sync timers m = when (m.env.native) do
   box <- Platform.measure "#workspace-content"
-  background <- B.cssProperty ".workspace" "--sapi-bg"
-  foreground <- B.cssProperty ".workspace" "--sapi-ink"
-  -- Memo HTML is already decoded as UTF-8 by the host and rendered in
-  -- Workspace. A native file view would guess the charset a second time.
+  background <- B.cssProperty (B.Selector ".workspace") "--sapi-bg"
+  foreground <- B.cssProperty (B.Selector ".workspace") "--sapi-ink"
   let guestTabs owner workspace = workspace {tabs=A.filter (not <<< M.isMemoTab (M.notes m owner)) workspace.tabs}
       workspaces = if native m then O.mapWithKey guestTabs m.workspaces else O.empty
       active = M.activeTab m
@@ -126,5 +140,10 @@ sync timers m = when (m.env.native) do
         tab <- A.find (\t -> t.id == key.id && t.path /= "") workspace.tabs
         pure {path:tab.path, seq:maybe "" _.seq tab.command}
       sourceFor _ = Nothing
-  B.nativeMessage $ D.json {workspaces, owner: if native m then m.selected else "", active:active.id, visible, dark: m.theme == "dark", background, foreground, captionBackground: background, rect:{x:box.x,y:box.y,width:box.width,height:box.height}}
+  let workspaceReady = m.localAvailable && m.snapshotContent /= Nothing && m.snapshot.corpora.id == (M.activeRecord m).id
+  let workspaceShellReady = m.localAvailable && not (A.null m.records) && (M.activeRecord m).location == X.Remote
+  B.nativeMessage $ D.json
+    { workspaceReady, workspaceShellReady, workspaces, owner: if native m then m.selected else "", active:active.id, visible
+    , dark: M.darkTheme m.theme, background, foreground, captionBackground: background
+    , rect:{x:box.x,y:box.y,width:box.width,height:box.height}}
   IdleTabs.observe timers (if visible then Just {owner:m.selected, id:active.id, epoch:m.epoch} else Nothing) sourceFor

@@ -1,13 +1,19 @@
 {-# LANGUAGE CPP #-}
 module Registry where
 
+import Platform (ClientOS(..), nativeOS)
 import Types
+import Endpoints (Endpoints(..), BuiltinRelay(..), readEndpoints)
+import Admission (admissionOpen)
+import qualified Telemetry
+import DataRoot
 import qualified Service as Service
 import Bridge
 import Client
 import Crypto (confirmationCode)
 import Setup
 import Control.Concurrent
+import Control.Concurrent.Async (Async, async, cancel, poll)
 import Control.Exception
 import Control.Monad
 import Data.Aeson hiding (pairs)
@@ -22,67 +28,76 @@ import qualified Data.UUID as UUID
 import qualified Data.UUID.V4 as UUID
 import System.Directory
 import System.FilePath
-import System.Info
-#ifndef mingw32_HOST_OS
-import System.Posix.Files (setFileMode)
-#endif
+
+data LocalHost = LocalHost { localRegistry :: Registry, startLocal :: IO (), stopLocal :: IO () }
+
+openedHosts :: LocalHost -> IO [LocalHost]
+openedHosts host = do
+ children <- readIORef (registryLocals (localRegistry host))
+ descendants <- mapM openedHosts (M.elems children)
+ pure (host : concat descendants)
 
 data Registry = Registry
  { registryService :: Service, registryBridge :: Bridge
- , registryOpenChild :: FilePath -> IO (Service, Bridge, IO ())
+ , registryOpenChild :: StorageChoice -> FilePath -> IO LocalHost
+ , registryBuiltins :: [BuiltinRelay]
+ , registryGuide :: Text
  , registryGuard :: MVar (), registrySaved :: IORef Value
- , registryLocals :: IORef (M.Map Text (Service, Bridge, IO ()))
+ , registryLocals :: IORef (M.Map Text LocalHost)
  , registryClients :: IORef (M.Map Text Client)
  , registryPending :: IORef (M.Map Text Pairing)
  , registryPairClients :: IORef (M.Map Text Client)
  , registryClosed :: IORef Bool
+ , registryCleanup :: MVar (Maybe (Async ()))
  }
 
-registryPath :: Registry -> FilePath
-registryPath registry = serviceRoot (registryService registry) </> "host-corpora.json"
 localAvailable :: Bool
-localAvailable = os `elem` ["darwin", "mingw32", "linux"]
+localAvailable = nativeOS `elem` [MacOS,Windows,Linux]
 registryLock :: Registry -> IO a -> IO a
 registryLock registry = withMVar (registryGuard registry) . const
 saveRegistry :: Registry -> IO ()
-saveRegistry registry = readIORef (registrySaved registry) >>= writeJSON (registryPath registry)
+saveRegistry registry = readIORef (registrySaved registry) >>= saveValue (registryService registry) "local/registry"
 
-newRegistry :: Service -> Bridge -> (FilePath -> IO (Service, Bridge, IO ())) -> IO Registry
+newRegistry :: Service -> Bridge -> (StorageChoice -> FilePath -> IO LocalHost) -> IO Registry
 newRegistry service bridge openChild = do
- saved <- readJSON (serviceRoot service </> "host-corpora.json") (obj [("locals",arr []),("remotes",empty)])
- identity <- Service.corporaIdentity service
- registry <- Registry service bridge openChild <$> newMVar () <*> newIORef saved
-   <*> newIORef (M.singleton (at identity "id") (service,bridge,pure ())) <*> newIORef M.empty
-   <*> newIORef M.empty <*> newIORef M.empty <*> newIORef False
- unless (null $ items saved "relay_cleanup") $ void $ forkIO $ registryLock registry $ cleanupRelays registry Nothing Nothing
+ saved <- loadValue service "local/registry" (obj [("locals",arr []),("remotes",empty)])
+ void (Service.corporaIdentity service)
+ endpoints <- readEndpoints
+ registry <- Registry service bridge openChild (builtinRelays endpoints) (relayGuide endpoints) <$> newMVar () <*> newIORef saved
+   <*> newIORef M.empty <*> newIORef M.empty
+   <*> newIORef M.empty <*> newIORef M.empty <*> newIORef False <*> newMVar Nothing
+ recoverRelays registry
  pure registry
 
-local :: Registry -> Text -> IO (Service, Bridge, IO ())
+local :: Registry -> Text -> IO Registry
+local registry identity | identity == serviceCorporaId (registryService registry) = pure registry
 local registry identity = do
  opened <- readIORef (registryLocals registry)
  case M.lookup identity opened of
-  Just value -> pure value
+  Just value -> pure (localRegistry value)
   Nothing -> do
    saved <- readIORef (registrySaved registry)
    require (str identity `elem` items saved "locals") 404 "Unknown corpora"
-   let folder = serviceRoot (registryService registry) </> "corporas" </> T.unpack identity
+   let parent = serviceRoot (registryService registry)
+   folder <- childPath parent identity
    exists <- doesFileExist (folder </> "corpora-identity.json")
    require exists 409 "Corpora files are unavailable. Restore them before opening."
-   child@(_,bridge,_) <- registryOpenChild registry folder
-   ownRelay <- savedRelay bridge
-   mainRelay <- savedRelay (registryBridge registry)
-   when (ownRelay == empty && mainRelay /= empty) $ writeJSON (relayPath bridge) mainRelay
-   modifyIORef' (registryLocals registry) (M.insert identity child)
-   pure child
+   bracketOnError (registryOpenChild registry (AttachChild parent identity) folder) stopLocal $ \child -> do
+    let bridge = registryBridge (localRegistry child)
+    ownRelay <- savedRelay bridge
+    mainRelay <- savedRelay (registryBridge registry)
+    when (ownRelay == empty && mainRelay /= empty) $ saveRelay bridge mainRelay
+    modifyIORef' (registryLocals registry) (M.insert identity child)
+    pure (localRegistry child)
 
 registryRecords :: Registry -> IO Value
 registryRecords registry = registryLock registry $ do
  saved <- readIORef (registrySaved registry)
  mainIdentity <- Service.corporaIdentity (registryService registry)
  localRecords <- if not localAvailable then pure [] else forM (get mainIdentity "id" : items saved "locals") $ \identity -> do
-  (service, bridge, _) <- local registry (text identity)
-  metadata <- Service.corporaIdentity service
-  status <- bridgeStatus bridge
+  selected <- local registry (text identity)
+  metadata <- Service.corporaIdentity (registryService selected)
+  status <- bridgeStatus (registryBridge selected)
   pure $ merge metadata $ obj [("location",str "Local"),("paired",get status "paired")]
  let remoteRecords = [put "location" (str "Remote") (get config "corpora") | (_,config) <- pairs (get saved "remotes")]
  pure $ obj [("local_available",Bool localAvailable),("corpora",arr (localRecords ++ remoteRecords))]
@@ -94,18 +109,22 @@ registryRoute registry identity method path input = do
  target <- registryLock registry $ do
   saved <- readIORef (registrySaved registry)
   if has (get saved "remotes") identity then do
+   admissionOpen (serviceAdmission (registryService registry)) >>= \open ->
+    require open 503 "Remote Corpora are unavailable until startup completes"
    cache <- readIORef (registryClients registry)
    client <- case M.lookup identity cache of
     Just value -> pure value
     Nothing -> do
-     value <- newClient (get (get saved "remotes") identity)
+     requireOpen registry
+     reporter <- readIORef (serviceTelemetry (registryService registry))
+     value <- newClient (bridgeCrypto (registryBridge registry)) (get (get saved "remotes") identity) >>= \client -> pure client {clientTelemetry=reporter}
      modifyIORef' (registryClients registry) (M.insert identity value)
      pure value
    pure (RemoteTarget client)
   else do
    require localAvailable 404 "Local corpora are unavailable on this device"
-   (service,bridge,_) <- local registry identity
-   pure (LocalTarget service bridge)
+   selected <- local registry identity
+   pure (LocalTarget (registryService selected) (registryBridge selected))
  require ("/api/" `T.isPrefixOf` path && not ("/api/host" `T.isPrefixOf` path) && not (T.any (=='%') $ T.takeWhile (/='?') path) && not (".." `T.isInfixOf` path) && not (T.any (=='\\') path)) 400 "Invalid corpora API path"
  if "/api/remote" `T.isPrefixOf` path then case target of
   RemoteTarget _ -> failure 403 "Pairing approval is available on the host only"
@@ -115,7 +134,7 @@ registryRoute registry identity method path input = do
     else failure 404 "Not found"
    pure (200,encode value,"application/json")
  else case target of
-  LocalTarget service _ -> Service.dispatch service method path input
+  LocalTarget service _ -> Service.dispatch Telemetry.Direct service (Service.Route method path) input
   RemoteTarget client -> do
    result@(status,body,_) <- clientRequest client method path input
    registryLock registry $ do
@@ -139,7 +158,7 @@ remoteAction registry bridge path input = registryLock registry $ do
     connection <- selectedConnection registry
     require (boolean (get input "saved") && not (boolean $ get input "local")) 409 "Choose the relay in Remote Control Relay Servers."
     identity <- Service.corporaIdentity (bridgeService bridge)
-    cleanupRelays registry (Just $ at connection "relay") (Just $ at identity "id")
+    cleanupRelays id registry (Just $ at connection "relay") (Just $ at identity "id")
     createPairing bridge connection
    else createPairing bridge input
   "/api/remote/approve" -> approvePairing bridge input
@@ -150,21 +169,34 @@ registryCreate :: Registry -> Value -> IO Value
 registryCreate registry input = do
  require localAvailable 403 "Local corpora are unavailable on this device"
  let name = at input "name"; scope = fallback (get input "scope") (str "")
- require (null (filter (`notElem` ["name","scope"]) (keys input)) && not (T.null $ T.strip name) && T.length name <= 200 && case scope of String value -> T.length value <= 16000; _ -> False) 400 "Provide a corpora name and scope of work"
+ let known = null (filter (`notElem` ["name","scope"]) (keys input))
+     named = not (T.null $ T.strip name) && T.length name <= 200
+     scoped = case scope of String value -> T.length value <= maxTextLength; _ -> False
+ require (known && named && scoped) 400 "Provide a corpora name and scope of work"
  identity <- UUID.toText <$> UUID.nextRandom
- let folder = serviceRoot (registryService registry) </> "corporas" </> T.unpack identity
- createDirectoryIfMissing True folder
-#ifndef mingw32_HOST_OS
- setFileMode folder 0o700
-#endif
+ folder <- childPath (serviceRoot (registryService registry)) identity
+ createDirectoryIfMissing True (takeDirectory folder)
+ makePrivateDirectory folder
  writeJSON (folder </> "corpora-identity.json") $ obj [("version",num 1),("corpora_id",str identity)]
  mainIdentity <- Service.corporaIdentity (registryService registry)
- writeJSON (folder </> "corpora-settings.json") $ obj [("name",str $ T.strip name),("scope",str $ T.strip $ text scope),("device",get mainIdentity "device"),("status",str "paused"),("revision",num 1),("operations",empty)]
- registryLock registry $ do
-  modifyIORef' (registrySaved registry) $ \saved -> put "locals" (arr $ items saved "locals" ++ [str identity]) saved
-  saveRegistry registry
-  (service,_,_) <- local registry identity
+ bracketOnError (registryOpenChild registry CreateCorpora folder) stopLocal $ \child -> do
+  let selected = localRegistry child
+      service = registryService selected
+      bridge = registryBridge selected
+  locked service $ saveValue service "corpora-settings" $ obj
+   [ ("name",str $ T.strip name),("scope",str $ T.strip $ text scope),("device",get mainIdentity "device")
+   , ("status",str "paused"),("revision",num 1),("operations",empty) ]
   metadata <- Service.corporaIdentity service
+  registryLock registry $ mask_ $ do
+   ownRelay <- savedRelay bridge
+   mainRelay <- savedRelay (registryBridge registry)
+   when (ownRelay==empty && mainRelay/=empty) $ saveRelay bridge mainRelay
+   saved <- readIORef (registrySaved registry)
+   let updated = put "locals" (arr $ items saved "locals" ++ [str identity]) saved
+   saveValue (registryService registry) "local/registry" updated
+   writeIORef (registrySaved registry) updated
+   modifyIORef' (registryLocals registry) (M.insert identity child)
+  emitTelemetry service Telemetry.CorporaCreated
   pure $ put "location" (str "Local") metadata
 
 data Pairing = Pairing Text Text PairingProgress
@@ -196,7 +228,10 @@ canApprovePairing closed pending = not closed && maybe False (not . pairCancelle
 
 beginPair :: Registry -> Value -> IO Value
 beginPair registry input = do
- client <- invitation input
+ reporter <- readIORef (serviceTelemetry (registryService registry))
+ let bridge = registryBridge registry
+ invited <- invitation (bridgeCrypto bridge) (hostKeys bridge) input
+ let client = invited {clientTelemetry=reporter}
  identity <- newId
  config <- readMVar (clientConfig client)
  code <- confirmationCode (get input "desktop") (get config "public") (at input "room")
@@ -206,6 +241,7 @@ beginPair registry input = do
   require (not $ boolean $ get (get saved "relay_servers") "reset_pending") 409 "Relay switch interrupted. Restart the app to finish."
   pending <- readIORef (registryPending registry)
   require (all (not . pairWaiting) pending) 409 "A connection is already waiting for approval"
+  requireOpen registry
   writeIORef (registryPending registry) (M.singleton identity item)
   modifyIORef' (registryPairClients registry) (M.insert identity client)
  let run = do
@@ -217,7 +253,8 @@ beginPair registry input = do
         saved <- readIORef (registrySaved registry)
         opened <- readIORef (registryLocals registry)
         let corporaId = at corpora "id"
-        require (M.notMember corporaId opened && str corporaId `notElem` items saved "locals") 409 "This corpora is already available locally"
+        let elsewhere = corporaId /= serviceCorporaId (registryService registry) && M.notMember corporaId opened
+        require (elsewhere && str corporaId `notElem` items saved "locals") 409 "This corpora is already available locally"
         configValue <- readMVar (clientConfig client)
         writeIORef (registrySaved registry) $ put "remotes" (put corporaId configValue $ get saved "remotes") saved
         saveRegistry registry
@@ -246,63 +283,60 @@ pairing registry identity cancelPairing = registryLock registry $ do
 
 closeRegistry :: Registry -> IO ()
 closeRegistry registry = do
- writeIORef (registryClosed registry) True
- clients <- readIORef (registryClients registry)
- pending <- readIORef (registryPairClients registry)
+ modifyMVar_ (registryCleanup registry) $ \task -> mapM_ cancel task >> pure Nothing
+ (clients,pending,opened) <- registryLock registry $ do
+  writeIORef (registryClosed registry) True
+  (,,) <$> readIORef (registryClients registry) <*> readIORef (registryPairClients registry) <*> readIORef (registryLocals registry)
  mapM_ revokeClient (M.elems clients ++ M.elems pending)
- opened <- readIORef (registryLocals registry)
- mapM_ (\(_,_,close) -> close) opened
+ mapM_ stopLocal opened
 
-resetSavedConnections :: FilePath -> [Value] -> Value -> IO ()
-resetSavedConnections root identities connection = forM_ (root : map ((root </> "corporas") </>) (map (T.unpack . text) identities)) $ \folder -> do
- let device = folder </> "remote-device.json"
- exists <- doesFileExist device
- when exists $ removeFile device
- present <- doesDirectoryExist folder
- when present $ writeJSON (folder </> "remote-relay.json") connection
+requireOpen :: Registry -> IO ()
+requireOpen registry = readIORef (registryClosed registry) >>= \closed -> require (not closed) 503 "Sapiens4 is stopping"
 
-recoverRelays :: FilePath -> IO ()
-recoverRelays root = do
- let path = root </> "host-corpora.json"
- saved <- readJSON path empty
- let state = get saved "relay_servers"
- when (boolean $ get state "reset_pending") $ do
-  selected <- maybe (failure 409 "Selected relay is unavailable") pure $ findId (at state "selected") (items state "servers")
-  resetSavedConnections root (items saved "locals") (get selected "connection")
-  writeJSON path $ put "remotes" empty $ put "relay_servers" (remove ["reset_pending"] state) saved
+recoverRelays :: Registry -> IO ()
+recoverRelays registry = do
+ saved <- readIORef (registrySaved registry)
+ let state=get saved "relay_servers"
+ when (boolean (get state "reset_pending")) $ do
+  let servers = items (withBuiltins (registryBuiltins registry) state) "servers"
+  selected <- maybe (failure 409 "Selected relay is unavailable") pure (findId (at state "selected") servers)
+  resetConnections registry (get selected "connection")
+  writeIORef (registrySaved registry) (put "remotes" empty (put "relay_servers" (remove ["reset_pending"] state) saved))
+  saveRegistry registry
 
 relayState :: Registry -> IO Value
 relayState registry = do
  saved <- readIORef (registrySaved registry)
- if has saved "relay_servers" then pure (get saved "relay_servers") else do
-  let builtin identity name relay available = obj [("id",str identity),("name",str name),("address",str $ relay <> "/beta"),("available",Bool available),("archived",Bool False),("builtin",Bool True),("connection",obj [("format",str connectionFormat),("relay",str relay),("beta",Bool True)])]
-      initial = [builtin "sapiens-beta" "Sapiens4 beta" "https://remote-relay.sapiens4.ai" True, builtin "utana-beta" "Utana beta" "https://remote-relay.utana.group" False]
-      root = serviceRoot (registryService registry)
-      folders = root : [root </> "corporas" </> T.unpack (text identity) | identity <- items saved "locals"]
-  (rows,selected) <- foldM (\(rows,selected) folder -> do
-    old <- try $ readConnection (folder </> "remote-relay.json")
-    case old of
-     Left (_::SomeException) -> pure (rows,selected)
-     Right connection -> do
-      row <- case find ((== connection) . (`get` "connection")) rows of
-       Just existing -> pure existing
-       Nothing -> do
-        identity <- newId
-        pure $ obj [("id",str identity),("name",str $ if folder == root then "My relay" else "Imported relay"),("connection",connection),("available",Bool True),("archived",Bool False),("builtin",Bool False)]
-      pure (if row `elem` rows then rows else rows ++ [row], if folder == root then get row "id" else selected)) (initial,str "sapiens-beta") folders
-  let state = obj [("servers",arr rows),("selected",selected),("revision",num 1),("beta_accepted",Bool False)]
+ let builtins = registryBuiltins registry
+ if has saved "relay_servers" then pure (withBuiltins builtins (get saved "relay_servers")) else do
+  let state = obj [("servers",arr (map builtinRow builtins)),("selected",str "sapiens-beta"),("revision",num 1),("beta_accepted",Bool False)]
   writeIORef (registrySaved registry) (put "relay_servers" state saved)
   saveRegistry registry
   pure state
+
+builtinRow :: BuiltinRelay -> Value
+builtinRow relay = obj
+ [("id",str (builtinId relay)),("name",str (builtinName relay)),("address",str $ origin <> "/beta")
+ ,("available",Bool (builtinAvailable relay)),("archived",Bool False),("builtin",Bool True)
+ ,("connection",obj [("format",str connectionFormat),("relay",str origin),("beta",Bool True)])]
+ where origin = builtinOrigin relay
+
+withBuiltins :: [BuiltinRelay] -> Value -> Value
+withBuiltins builtins state = put "servers" (arr (map current builtins ++ filter (not . boolean . (`get` "builtin")) rows)) state
+ where
+ rows = items state "servers"
+ current relay = let row = builtinRow relay in maybe row (\saved -> put "archived" (get saved "archived") row) (findId (builtinId relay) rows)
 
 findRelay :: Value -> Text -> IO Value
 findRelay state identity = maybe (failure 404 "Unknown relay server") pure $ findId identity (items state "servers")
 
 relayView :: Registry -> Maybe Text -> IO Value
-relayView registry identity = registryLock registry $ relayState registry >>= \state -> maybe (pure $ publicRelays state) (findRelay state) identity
+relayView registry identity = registryLock registry $ relayState registry >>= \state -> maybe (pure $ publicRelays registry state) (findRelay state) identity
 
-publicRelays :: Value -> Value
-publicRelays state = obj [("selected",get state "selected"),("revision",get state "revision"),("beta_accepted",get state "beta_accepted"),("servers",arr $ map public $ items state "servers")]
+publicRelays :: Registry -> Value -> Value
+publicRelays registry state = obj
+ [("selected",get state "selected"),("revision",get state "revision"),("beta_accepted",get state "beta_accepted")
+ ,("guide",str (registryGuide registry)),("servers",arr $ map public $ items state "servers")]
  where public row = merge (remove ["connection"] row) $ obj [("address",fallback (get row "address") $ get (get row "connection") "relay"),("beta",Bool $ boolean $ get (get row "connection") "beta")]
 
 selectedConnection :: Registry -> IO Value
@@ -321,6 +355,7 @@ planRelayChange key state input = do
  row <- if T.null identity then pure Null else maybe (Left (APIError 404 "Unknown relay server")) Right (findId identity (items state "servers"))
  (changed,reset) <- case action of
   "save" -> do
+   check (not (boolean (get row "builtin"))) 409 "Built-in relays cannot be edited."
    let name = at input "name"
    check (not (T.null $ T.strip name) && T.length name <= 200) 400 "Enter a name (up to 200 characters)."
    connection <- either (\(APIError _ message) -> Left (APIError 409 message)) Right (connectionValue (get input "connection"))
@@ -360,29 +395,31 @@ relayChange registry input = registryLock registry $ do
   resetConnections registry (get selected "connection")
   modifyIORef' (registrySaved registry) $ put "relay_servers" next
  saveRegistry registry
- pure $ put "reset" (Bool reset) $ publicRelays next
+ pure $ put "reset" (Bool reset) $ publicRelays registry next
 
 queueRelayCleanup :: Registry -> IO ()
 queueRelayCleanup registry = do
  saved <- readIORef (registrySaved registry)
  identity <- Service.corporaIdentity (registryService registry)
- let root = serviceRoot (registryService registry)
-     folders = (root,at identity "id") : [(root </> "corporas" </> T.unpack (text key),text key) | key <- items saved "locals"]
- entries <- forM folders $ \(folder,key) -> (do
-  config <- readJSON (folder </> "remote-device.json") Null
-  if all (has config) ["relay","room","token"] then pure $ Just $ obj [("relay",get config "relay"),("room",get config "room"),("token",get config "token"),("corpora_id",fallback (get config "corpora_id") $ str key)] else pure Nothing) `catch` \(_::SomeException) -> pure Nothing
+ entries <- forM (get identity "id":items saved "locals") $ \key -> do
+  selected <- local registry (text key)
+  config <- loadValue (registryService selected) "local/device" Null
+  let connection = obj [("relay",get config "relay"),("room",get config "room"),("token",get config "token"),("corpora_id",key)]
+  pure $ if all (has config) ["relay","room","token"] then Just connection else Nothing
  writeIORef (registrySaved registry) $ put "relay_cleanup" (arr $ nub $ items saved "relay_cleanup" ++ catMaybes entries) saved
 
-cleanupRelays :: Registry -> Maybe Text -> Maybe Text -> IO ()
-cleanupRelays registry relay identity = do
+cleanupRelays :: (IO () -> IO ()) -> Registry -> Maybe Text -> Maybe Text -> IO ()
+cleanupRelays save registry relay identity = do
  saved <- readIORef (registrySaved registry)
  forM_ (items saved "relay_cleanup") $ \item -> when (maybe True (== at item "relay") relay && maybe True (== at item "corpora_id") identity) $ do
   closed <- readIORef (registryClosed registry)
   unless closed $ do
    deleted <- deleteRoom item
-   when deleted $ do
-    modifyIORef' (registrySaved registry) $ \current -> put "relay_cleanup" (arr $ filter (/=item) $ items current "relay_cleanup") current
-    saveRegistry registry
+   when deleted $ save $ do
+    current <- readIORef (registrySaved registry)
+    when (item `elem` items current "relay_cleanup") $ do
+     writeIORef (registrySaved registry) $ put "relay_cleanup" (arr $ filter (/=item) $ items current "relay_cleanup") current
+     saveRegistry registry
 
 resetConnections :: Registry -> Value -> IO ()
 resetConnections registry connection = do
@@ -390,8 +427,23 @@ resetConnections registry connection = do
  clients <- atomicModifyIORef' (registryClients registry) (\current -> (M.empty,current))
  pending <- readIORef (registryPairClients registry)
  mapM_ revokeClient (M.elems clients ++ M.elems pending)
- opened <- readIORef (registryLocals registry)
- mapM_ (\(_,bridge,_) -> void $ revokeBridge bridge False) opened
  saved <- readIORef (registrySaved registry)
- resetSavedConnections (serviceRoot $ registryService registry) (items saved "locals") connection
- void $ forkIO $ registryLock registry $ cleanupRelays registry Nothing Nothing
+ children <- mapM (local registry . text) (items saved "locals")
+ forM_ (registry:children) $ \r -> do
+  void (revokeBridge (registryBridge r) False)
+  saveRelay (registryBridge r) connection
+ startRegistry registry
+
+startRegistry :: Registry -> IO ()
+startRegistry registry = modifyMVar_ (registryCleanup registry) $ \old -> do
+ running <- maybe (pure False) (fmap isNothing . poll) old
+ closed <- readIORef (registryClosed registry)
+ saved <- readIORef (registrySaved registry)
+ let idle = running || closed || null (items saved "relay_cleanup")
+ if idle then pure old
+ else Just <$> async (cleanupRelays (registryLock registry) registry Nothing Nothing)
+
+prepareRegistry :: Registry -> IO ()
+prepareRegistry registry = when localAvailable $ registryLock registry $ do
+ saved <- readIORef (registrySaved registry)
+ mapM_ (local registry . text) (items saved "locals")

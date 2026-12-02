@@ -1,7 +1,11 @@
 module Client where
 
 import Types
+import qualified Telemetry
+import qualified TelemetryWire
 import Crypto
+import BrowserCrypto
+import HostKeys (HostKeys(..))
 import Transport
 import Control.Concurrent.MVar
 import Control.Concurrent.Async (AsyncCancelled)
@@ -19,9 +23,11 @@ import System.Environment
 
 
 data ClientTransport = Disconnected | Connected Text SocketClient
-data Client = Client { clientConfig :: MVar Value, clientSocket :: MVar ClientTransport, clientGuard :: MVar (), clientRevoked :: IORef Bool }
-newClient :: Value -> IO Client
-newClient config = Client <$> newMVar config <*> newMVar Disconnected <*> newMVar () <*> newIORef False
+data Client = Client
+ { clientCrypto :: BrowserCrypto, clientConfig :: MVar Value, clientSocket :: MVar ClientTransport
+ , clientGuard :: MVar (), clientRevoked :: IORef Bool, clientTelemetry :: Maybe Telemetry.Telemetry }
+newClient :: BrowserCrypto -> Value -> IO Client
+newClient browser config = Client browser <$> newMVar config <*> newMVar Disconnected <*> newMVar () <*> newIORef False <*> pure Nothing
 closeClient :: Client -> IO ()
 closeClient c = modifyMVar_ (clientSocket c) $ \transport -> do
  case transport of Disconnected -> pure (); Connected _ socket -> closeSocket socket
@@ -40,9 +46,19 @@ exchange c payload duration = withMVar (clientGuard c) $ \_ -> do
  ident <- newId
  time <- seconds
  hostname <- maybe "" T.pack <$> lookupEnv "HOSTNAME"
- let body = merge (obj [("id",str ident),("expires",toJSON (time+duration)),("corpora_id",get (get config "corpora") "id"),("connection_id",str connection),
-             ("device_info",obj [("name",str hostname),("platform",str (T.pack os)),("client",str "Sapiens4 desktop")])]) payload
- frame <- pack (get config "private") (get config "desktop") (at config "room") PhoneToDesktop body
+ outgoing <- case (at payload "method",T.splitOn "/" (T.takeWhile (/='?') (at payload "path"))) of
+  ("POST",["","api","agents",_,"messages"]) -> do
+   let requested = TelemetryWire.parseClientContext (get (get payload "data") "client_context")
+   source <- maybe (pure Nothing) (\reporter -> Telemetry.localClientContext reporter requested) (clientTelemetry c)
+   pure (put "data" (put "client_context" (TelemetryWire.clientContextValue source) (get payload "data")) payload)
+  _ -> pure payload
+ let pairing = payloadKind payload==PairKind
+ context <- if pairing then maybe (pure Nothing) Telemetry.nativeClientContext (clientTelemetry c) else pure Nothing
+ let device = obj [("name",str hostname),("platform",str (T.pack os)),("client",str "Sapiens4 desktop")]
+     envelope = [("id",str ident),("expires",toJSON (time+duration)),("corpora_id",get (get config "corpora") "id")
+                ,("connection_id",str connection),("device_info",device)]
+     body = merge (obj (envelope ++ [("telemetry_context",TelemetryWire.clientContextValue context) | pairing])) outgoing
+ frame <- pack (clientCrypto c) (get config "private") (get config "desktop") (at config "room") PhoneToDesktop body
  let transport action = action `catch` \(APIError _ message) -> ioError (userError $ T.unpack message)
      unreachable (errorValue::SomeException) = case fromException errorValue :: Maybe SomeAsyncException of
       Just _ -> throwIO errorValue
@@ -53,7 +69,7 @@ exchange c payload duration = withMVar (clientGuard c) $ \_ -> do
   socket <- transport $ modifyMVar (clientSocket c) $ \existing -> case existing of
    Connected _ socket -> pure (existing,socket)
    Disconnected -> do
-    socket <- openSocket config
+    socket <- openSocket (cryptoClock (clientCrypto c)) config
     pure (Connected connection socket,socket)
   nowRevoked <- readIORef (clientRevoked c)
   when nowRevoked (closeClient c >> failure 410 "Remote connection was revoked")
@@ -65,7 +81,10 @@ exchange c payload duration = withMVar (clientGuard c) $ \_ -> do
        case incoming of
         Nothing -> wait
         Just item -> do
-         decoded <- try (unpack (get config "private") (get config "desktop") (at config "room") DesktopToPhone (get item "frame"))
+         decoded <- try (unpack (clientCrypto c) (get config "private") (get config "desktop") (at config "room") DesktopToPhone (get item "frame"))
+         case decoded of
+          Left err@(APIError 503 _) -> closeClient c >> throwIO err
+          _ -> pure ()
          void $ transport $ socketCall socket (AckMessage (get item "id"))
          case responseDecision ident decoded of
           IgnoreResponse -> wait
@@ -85,6 +104,13 @@ clientRequest c method path body = do
  result <- exchange c (obj [("kind",str "request"),("op",str "api"),("method",str method),("path",str path),("data",maybe Null id body)]) 12
  raw <- if boolean (get result "binary") then BL.fromStrict <$> unb64 (get result "body") Nothing else pure (encode (get result "body"))
  pure (int (get result "status"),raw,at result "mime")
+data PayloadKind = PairKind | OtherKind deriving Eq
+
+payloadKind :: Value -> PayloadKind
+payloadKind payload = case at payload "kind" of
+ "pair" -> PairKind
+ _ -> OtherKind
+
 validateInvitation :: Double -> Value -> Validation Text
 validateInvitation time value = do
  check (at value "v"==protocol) 400 "Invalid pairing invitation"
@@ -97,12 +123,15 @@ validateInvitation time value = do
  void (decodeBase64 (get value "desktop") (Just 32))
  pure relay
 
-invitation :: Value -> IO Client
-invitation value = do
+invitation :: BrowserCrypto -> IO HostKeys -> Value -> IO Client
+invitation browser loadKeys value = do
  time <- seconds
  relay <- validated (validateInvitation time value)
- (private,public) <- keypair
- newClient (obj [("relay",str relay),("room",get value "room"),("token",get value "token"),("desktop",get value "desktop"),("private",str private),("public",str public)])
+ requireBrowser browser
+ owned <- loadKeys
+ newClient browser (obj
+  [("relay",str relay),("room",get value "room"),("token",get value "token"),("desktop",get value "desktop")
+  ,("private",str (hostPrivate owned)),("public",str (hostPublic owned))])
 pairClient :: Client -> Value -> IO Value
 pairClient c value = do
  time <- seconds

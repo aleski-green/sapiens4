@@ -5,7 +5,7 @@ import Control.Promise (toAffE)
 import Data.Argonaut.Core (Json)
 import Data.Array as A
 import Data.Foldable (traverse_)
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), maybe)
 import Data.String as S
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
@@ -15,7 +15,7 @@ import Effect.Exception (error)
 import Effect.Exception as Exception
 import Effect.Ref as Ref
 import Foreign.Object as O
-import Libs4.Browser as B
+import Sapiens.BrowserFFI as B
 import Sapiens.Data as D
 import Sapiens.Domain as X
 import Sapiens.Remote as R
@@ -24,7 +24,16 @@ import Sapiens.IdleTabs as IdleTabs
 
 data Pairing = NoPairing | LocalPairing String | RemotePairing R.Transport
 
-type Runtime = { idleTabs :: IdleTabs.Timers, updates :: Updates.Updates, clients :: Ref.Ref (O.Object R.Transport), credentials :: Ref.Ref (O.Object Json), camera :: Ref.Ref (Maybe B.Camera), pairing :: Ref.Ref Pairing, persistedSnapshot :: Ref.Ref (Maybe {key :: String, content :: X.SnapshotContent}) }
+type Runtime =
+  { idleTabs :: IdleTabs.Timers
+  , updates :: Updates.Updates
+  , clients :: Ref.Ref (O.Object R.Transport)
+  , credentials :: Ref.Ref (O.Object Json)
+  , camera :: Ref.Ref (Maybe B.Camera)
+  , pairing :: Ref.Ref Pairing
+  , persistedSnapshot :: Ref.Ref (Maybe {key :: String, content :: X.SnapshotContent})
+  , telemetryHeartbeat :: Ref.Ref Number
+  , telemetryChecked :: Ref.Ref {at :: Number, host :: String} }
 type Registry = { records :: Array X.Corpora, localAvailable :: Boolean }
 
 create :: Effect Runtime
@@ -36,22 +45,25 @@ create = ado
   camera <- Ref.new Nothing
   pairing <- Ref.new NoPairing
   persistedSnapshot <- Ref.new Nothing
-  in {idleTabs,updates,clients,credentials,camera,pairing,persistedSnapshot}
+  telemetryHeartbeat <- Ref.new 0.0
+  telemetryChecked <- Ref.new {at:0.0,host:""}
+  in {idleTabs,updates,clients,credentials,camera,pairing,persistedSnapshot,telemetryHeartbeat,telemetryChecked}
 
 read :: String -> Effect Json
-read key = D.parse <$> B.storageRead key
+read key = maybe D.null D.parse <$> B.storageRead key
 
 write :: String -> Json -> Effect Boolean
 write key value = do
-  ok <- B.storageWrite key $ D.encode value
+  ok <- B.storageWrite (B.StorageKey key) $ D.encode value
   if ok || S.take 12 key == "s4.snapshot." then pure ok else do
     keys <- B.storageKeys
     traverse_ B.storageRemove $ A.filter (\k -> S.take 12 k == "s4.snapshot.") keys
-    B.storageWrite key $ D.encode value
+    B.storageWrite (B.StorageKey key) $ D.encode value
 
 json :: String -> String -> Json -> Aff Json
 json path method body = do
-  response <- toAffE $ B.request path method (if method == "GET" || method == "HEAD" then "" else D.encode body) $ D.json {"Content-Type": "application/json", "X-Sapiens-Local": "1"}
+  let headers = D.json {"Content-Type": "application/json", "X-Sapiens-Local": "1"}
+  response <- toAffE $ B.request path $ {method, body: if B.bodyless method then "" else D.encode body, headers}
   let value = D.parse $ D.s "text" response
   when (D.n "status" response < 200.0 || D.n "status" response >= 300.0) $ throwError $ error $ D.fallback "Request failed" (D.s "error" value)
   unless (D.valid value) $ throwError $ error "Invalid host response"
@@ -87,7 +99,7 @@ registry runtime remote origin = if remote then do
     pure {records:map (\r -> (X.corpora r) {key=D.s "id" r}) (D.rows "corpora" data_),localAvailable:D.b "local_available" data_}
 
 authenticate :: Runtime -> Boolean -> X.Corpora -> Aff Unit
-authenticate runtime remote record = when remote $ client runtime record >>= \transport -> void $ R.authenticate transport false
+authenticate runtime remote record = when remote $ client runtime record >>= \transport -> void $ R.authenticate transport R.Resume
 
 decorate :: String -> Json -> Effect Json
 decorate key snapshot = do
@@ -96,7 +108,6 @@ decorate key snapshot = do
       merged = D.put "workspaces" (if D.valid $ D.get "workspaces" prefs then D.get "workspaces" prefs else D.get "workspaces" local) $ D.merge prefs local
   pure $ if D.valid local then D.put "preferences" merged snapshot else snapshot
 
--- Accepted content and successful persistence have independent lifetimes.
 cacheSnapshot :: Runtime -> String -> X.SnapshotContent -> Json -> Effect Unit
 cacheSnapshot runtime key content snapshot = Exception.catchException (const $ Ref.write Nothing runtime.persistedSnapshot) do
   previous <- Ref.read runtime.persistedSnapshot

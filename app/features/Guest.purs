@@ -6,7 +6,7 @@ import Data.Argonaut.Core (Json)
 import Data.Array as A
 import Data.String as S
 import Effect (Effect)
-import Libs4.Browser as B
+import Sapiens.BrowserFFI as B
 import Sapiens.Data as D
 import Sapiens.Environment (Environment)
 import Sapiens.Browser as Browser
@@ -16,7 +16,7 @@ applyTheme settings = do
   env <- Platform.environment
   let theme = Browser.themeSettings env.dark settings
       managed = managedDocument env
-  when managed $ B.styleSheet "sapiens-document-theme" $ style theme
+  when managed $ B.styleSheet (B.StyleId "sapiens-document-theme") $ style theme
   pure $ D.bool managed
 
 managedDocument :: Environment -> Boolean

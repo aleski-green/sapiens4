@@ -2,12 +2,13 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 module GroupChat where
 
-import Control.Concurrent
 import Control.Exception
 import Control.Monad
 import Data.Aeson hiding (pairs)
 import Data.Char
 import Data.IORef
+import Control.Concurrent.STM (atomically, readTVarIO)
+import Cancellation (signalCancel)
 import Data.List
 import qualified Data.Map.Strict as Map
 import Data.Maybe
@@ -48,7 +49,7 @@ findRequest s rid = do
  pure (listToMaybe [(g,r) | (g,r) <- concat requests,requestId r == rid])
 activeRoot :: Service -> Text -> Text -> IO Text
 activeRoot s gid actor = if actor == "admin" then pure "" else do
- runs <- Map.elems <$> readMVar (serviceRuns s)
+ runs <- Map.elems <$> readTVarIO (serviceRuns s)
  requests <- mapM (findRequest s . runId) (filter ((== AgentId actor) . runOwner) runs)
  pure (fromMaybe "" (listToMaybe [at (toJSON r) "root" | Just (g,r) <- requests,at g "id" == gid]))
 submitGroup :: Service -> Text -> Value -> Text -> IO Value
@@ -74,11 +75,16 @@ submitGroup s gid input actor = do
    calls <- mapM (\target -> newRequest entry target root) (filter (/= actor) (nub addressed))
    void (saveGroup s (put "requests" (arr (items group "requests" ++ calls)) (append "messages" entry group)) actor "message" (get entry "id"))
    when (actor == "admin") $ DB.forgetDrafts s gid attachments
-   dispatchGroups s
+   projectQueuedGroups s
    pure entry
 
-dispatchGroups :: Service -> IO ()
-dispatchGroups s = do
+hasQueuedGroups :: Service -> IO Bool
+hasQueuedGroups s = do
+ groups <- filter (not . boolean . (`get` "archived")) <$> DB.values s DB.Groups
+ any (any ((==Queued) . requestStatus)) <$> mapM readRequests groups
+
+projectQueuedGroups :: Service -> IO ()
+projectQueuedGroups s = do
  stopping <- readIORef (serviceStopping s)
  unless stopping $ DB.values s DB.Groups >>= mapM_ dispatch
  where
@@ -92,7 +98,7 @@ dispatchGroups s = do
    storeGroup s (replace "requests" actual latest)
   projected <- DB.turns s
   state <- agentState s target
-  runs <- Map.elems <$> readMVar (serviceRuns s)
+  runs <- Map.elems <$> readTVarIO (serviceRuns s)
   workloads <- DB.values s DB.Workloads
   when (requestReady (AgentId target) (requestId typed) (map runOwner runs) state workloads projected) $ do
    entry <- maybe (failure 409 "Group request message is missing") pure (findId (at request "message") (items group "messages"))
@@ -251,12 +257,12 @@ actionGroup s gid rid action = do
     void (saveGroup s (put "messages" (arr messages) updated) "admin" "call retried" (str rid))
    else if action == "cancel" then do
     turnResult (validateTurnAction Cancel status)
-    runs <- readMVar (serviceRuns s)
+    runs <- readTVarIO (serviceRuns s)
     case Map.lookup (RunId rid) runs of
-     Just run -> writeIORef (runCancel run) True
+     Just run -> atomically (signalCancel (runCancel run))
      Nothing -> modifyTurns s owner (\t -> if turnId t == RunId rid then t { turnStatus = Cancelled } else t)
     void (saveGroup s group "admin" "call cancelled" (str rid))
    else failure 404 "Unknown turn action"
    DB.project s owner
- reconcileGroups s; dispatchGroups s
+ reconcileGroups s; projectQueuedGroups s
  pure (obj [("saved",Bool True)])

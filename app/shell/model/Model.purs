@@ -13,8 +13,9 @@ import Data.String as S
 import Data.Tuple (Tuple(..))
 import Foreign.Object as O
 import Halogen (SubscriptionId)
-import Libs4.Browser (Voice)
-import Libs4.Browser as B
+import Sapiens.BrowserFFI (Voice)
+import Sapiens.BrowserFFI as B
+import Sapiens.Config as Config
 import Sapiens.Data as D
 import Sapiens.Browser as Browser
 import Sapiens.Domain as X
@@ -38,7 +39,28 @@ decodePreview memo value = case toString (D.get "content" value) of
 
 type Request = { epoch :: Int, sequence :: Int, key :: String, revision :: String, path :: String }
 
-data DialogKind = AppMenu | WorkspaceSettings | Computer | AgentSettings | GroupSettings | Attach | Reference X.AttachmentKind | DecisionPrompts | GroupTask | CreateCorpora | EditCorpora | ConnectRemote | HostPairing | RelayList | RelayAdd | RelaySwitch | RelayTerms | Installation | Notice
+data DialogKind
+  = AppMenu
+  | WorkspaceSettings
+  | Models
+  | AIProviders
+  | Computer
+  | AgentSettings
+  | GroupSettings
+  | Attach
+  | Reference X.AttachmentKind
+  | DecisionPrompts
+  | GroupTask
+  | CreateCorpora
+  | EditCorpora
+  | ConnectRemote
+  | HostPairing
+  | RelayList
+  | RelayAdd
+  | RelaySwitch
+  | RelayTerms
+  | Installation
+  | Notice
 
 derive instance eqDialogKind :: Eq DialogKind
 
@@ -86,11 +108,8 @@ connectionResult reachable = case _ of
   ChangingLifecycle _ -> ChangingLifecycle reachable
   _ -> if reachable then Online else Offline
 
--- | Where a recording is in its life. The recorder exists only while recording, and how it
--- | ends is decided once, when Stop or Send is pressed.
 data RecordingPhase = Starting | Recording Voice | Stopping StopAction
 
--- | What happens when recording stops: keep the voice messages for review, or send them.
 data StopAction = Review | SendAfter
 derive instance eqStopAction :: Eq StopAction
 
@@ -104,24 +123,30 @@ phaseRecorder = case _ of
   Recording recorder -> Just recorder
   _ -> Nothing
 
--- | One voice recording in progress. Pieces wait in 'queue' and are uploaded one at a time,
--- | in order, to 'path' (captured when recording started, so switching chats cannot redirect them).
--- | Uploading runs alongside recording, so its state stays separate from 'phase'.
 type VoiceSession =
   { owner :: String, path :: String, epoch :: Int, phase :: RecordingPhase, subscription :: SubscriptionId
   , queue :: Array X.VoicePiece, sending :: Boolean, attempts :: Int, pieces :: Int
-  , recording :: String, startedAt :: Number, elapsed :: Number }
+  , recording :: Maybe String, elapsed :: Number }
 
--- | One chat's voice messages being sent one by one, in order, each as soon as its own
--- | transcript is ready. Kept per chat ('outboxes'), so one chat never blocks another.
--- | 'epoch' ties it to the corpora it was started in: after a switch it is dropped, never sent elsewhere.
 type Outbox = { epoch :: Int, path :: String, text :: String, others :: Array String, voices :: Array String, sending :: Boolean }
 
--- | The selected chat is recording or sending voice messages, so it must not send anything else yet.
 voiceBusy :: Model -> Boolean
 voiceBusy m = O.member m.selected m.outboxes || case m.voice of
   Just v -> v.owner == m.selected
   Nothing -> false
+
+voicePending :: Model -> Boolean
+voicePending m = not (O.isEmpty m.outboxes) || case m.voice of
+  Just _ -> true
+  Nothing -> false
+
+data AppUpdate = UpdateHidden | UpdateAvailable | UpdateDownloading | UpdatePreparing | UpdateBusy | UpdateFailed
+
+updateInProgress :: AppUpdate -> Boolean
+updateInProgress = case _ of
+  UpdateDownloading -> true
+  UpdatePreparing -> true
+  _ -> false
 
 type Model = Record (InterfaceState (ContentState SessionState))
 
@@ -129,6 +154,7 @@ type InterfaceState r =
   ( selected :: String, activity :: N.Activity, scope :: N.Scope, groupView :: Maybe String
   , panes :: Array N.Pane, search :: String, searchOpen :: Boolean, menu :: Maybe String
   , dialog :: Maybe Dialog, dialogStack :: Array Dialog, theme :: String
+  , appUpdate :: AppUpdate
   , toast :: String, feedback :: String, address :: String, addressOpen :: Boolean
   | r )
 
@@ -148,11 +174,21 @@ type SessionState =
   , epoch :: Int, sequence :: Int, now :: Number, env :: Environment
   , records :: Array X.Corpora, active :: String, connection :: ConnectionState
   , localAvailable :: Boolean, showArchived :: Boolean, installRequired :: Boolean
+  , telemetryEnabled :: Boolean, browserTelemetryEnabled :: Boolean, telemetryInterval :: Number, telemetryError :: String
+  , appUpdateCheckedAt :: Number
   , preferencesSaved :: String, voice :: Maybe VoiceSession, outboxes :: O.Object Outbox
   )
 
 fastPoll :: Number
 fastPoll = 750.0
+
+darkTheme :: String -> Boolean
+darkTheme theme = case theme of
+  "dark" -> true
+  _ -> false
+
+appUpdateCheckMillis :: Number
+appUpdateCheckMillis = 43200000.0
 
 initial :: Environment -> Model
 initial env =
@@ -162,6 +198,9 @@ initial env =
   , snapshotContent:Nothing, polling:false,pollGeneration:0,fallbackDelay:fastPoll,saving:false,lastPreview:0.0,nativeReporting:false,nativeReports:[]
   , epoch:0, sequence:0, now:0.0, env, panes:[N.ChatPane,N.Sidebar,N.Workspace], search:"", searchOpen:false, menu:Nothing, dialog:Nothing
   , records:[], active:"", connection:Offline, localAvailable:false, showArchived:false
+  , telemetryEnabled:false,browserTelemetryEnabled:false,telemetryInterval:0.0,telemetryError:""
+  , appUpdateCheckedAt:0.0
+  , appUpdate:UpdateHidden
   , toast:"", feedback:"", theme:if env.dark then "dark" else "light", installRequired:false
   , dialogStack:[], preview:NotAsked, address:"", addressOpen:false, scrollPosition:Nothing, restoringScroll:false, preferencesSaved:""
   }
@@ -171,6 +210,9 @@ agent model id = fromMaybe (fromMaybe X.emptyEntity $ A.head model.agents) $ X.f
 
 selected :: Model -> X.Entity
 selected model = agent model model.selected
+
+selectedChat :: Model -> Maybe String
+selectedChat m = if S.null m.selected then Nothing else Just m.selected
 
 isGroup :: X.Entity -> Boolean
 isGroup a = a.kind == X.Group
@@ -190,12 +232,11 @@ draft m = fromMaybe "" $ O.lookup m.selected m.drafts
 attachments :: Model -> Array X.Attachment
 attachments m = fromMaybe [] $ O.lookup m.selected m.attachments
 
--- A message carries all ordinary attachments and at most one voice clip.
 ordinaryAttachmentCount :: Model -> Int
 ordinaryAttachmentCount = A.length <<< A.filter (not <<< X.isVoice) <<< attachments
 
 firstMessageFull :: Model -> Boolean
-firstMessageFull m = ordinaryAttachmentCount m + (if A.any X.isVoice (attachments m) then 1 else 0) >= 8
+firstMessageFull m = ordinaryAttachmentCount m + (if A.any X.isVoice (attachments m) then 1 else 0) >= Config.maxAttachments
 
 workspace :: Model -> X.Workspace
 workspace m = fromMaybe (X.workspace D.empty) $ O.lookup m.selected m.workspaces
@@ -235,9 +276,6 @@ project raw m = projectSnapshot (X.snapshot raw) m
 projectSnapshot :: X.Snapshot -> Model -> Model
 projectSnapshot snapshot m = withWorkspaces snapshot.preferences m { snapshot=snapshot, agents=agents, messages=messages, selected=id, groupView=groupView, scope=scope, attachments=refreshed }
   where
-  -- Voice chips waiting in the composer pick up their transcript as the host finishes it. A chip the
-  -- host had before but no longer has was sent or removed on another device and leaves; a chip the host
-  -- has not seen yet was just added here and stays; a new chip on the host was added elsewhere and appears.
   refreshed = O.mapWithKey syncDrafts (O.union m.attachments (map (const []) snapshot.attachment_drafts))
   syncDrafts owner items =
     let latest = fromMaybe [] (O.lookup owner snapshot.attachment_drafts)
@@ -355,7 +393,6 @@ valueOf = case _ of
   Ready _ value -> Just value
   _ -> Nothing
 
--- | Chips this device saved but the host refused (already sent from another device) leave the composer.
 dropRejected :: Json -> Json -> O.Object (Array X.Attachment) -> O.Object (Array X.Attachment)
 dropRejected sent kept = O.mapWithKey (\owner items -> A.filter (\item -> not (A.elem item.id (ids owner sent)) || A.elem item.id (ids owner kept)) items)
   where
